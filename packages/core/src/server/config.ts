@@ -16,6 +16,8 @@ export const CONFIG_FILE_NAMES = ['wxa.config.ts', 'wxa.config.mts', 'wxa.config
 export interface WxaConfig {
   /** 小程序项目目录（project.config.json 所在目录），写了之后命令行可以不写项目目录 */
   project?: string;
+  /** 多项目本机预览，每个项目独立选择基础库和 setup */
+  projects?: Array<{ project: string; baselib?: string; setup?: string | false }>;
   /** 端口号，默认 3000，被占用时换用后面空闲的端口 */
   port?: number;
   /** 监听地址，默认 localhost；true 时监听所有地址，局域网也能访问 */
@@ -43,7 +45,7 @@ export interface WxaConfig {
 }
 
 const CONFIG_KEYS = new Set<string>([
-  'project', 'port', 'host', 'open', 'baselib', 'watch', 'setup', 'session', 'devtoolsLogin', 'forwardConsole', 'extensions', 'pageTransition', 'webViewWindow'
+  'project', 'projects', 'port', 'host', 'open', 'baselib', 'watch', 'setup', 'session', 'devtoolsLogin', 'forwardConsole', 'extensions', 'pageTransition', 'webViewWindow'
 ] satisfies Array<keyof WxaConfig>);
 
 /** dir 下约定名称的配置文件，没有时为 null */
@@ -76,10 +78,13 @@ export async function loadConfigFile(file: string, warn: (message: string) => vo
 
   const dir = path.dirname(file);
   const resolve = (value: string) => path.resolve(dir, value);
+  if (config.project && config.projects) throw new Error('配置文件的 project 和 projects 只能选一个');
+  const setupPath = (setup?: string | false) => typeof setup === 'string' ? resolve(setup) : setup;
   return {
     ...config,
     project: config.project && resolve(config.project),
-    setup: typeof config.setup === 'string' ? resolve(config.setup) : config.setup,
+    projects: config.projects?.map(item => ({ ...item, project: resolve(item.project), setup: setupPath(item.setup) })),
+    setup: setupPath(config.setup),
     extensions: config.extensions?.map(extension => (typeof extension === 'string' && extension.startsWith('.') ? resolve(extension) : extension))
   };
 }

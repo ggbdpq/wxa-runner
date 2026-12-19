@@ -77,6 +77,17 @@ export class MiniProgram {
     }
   }
 
+  /** 编译产物也有 project.config.json 时，复用指向同一产物、同一 AppID 的上级项目窗口。 */
+  get devtoolsProjectPath(): string {
+    if (this.projectPath !== this.root) return this.projectPath;
+    const parent = path.dirname(this.projectPath);
+    const config = readJsonFile(path.join(parent, 'project.config.json'));
+    if (config?.appid === this.appid && config.miniprogramRoot && path.resolve(parent, config.miniprogramRoot) === this.root) {
+      return parent;
+    }
+    return this.projectPath;
+  }
+
   /** project.config.json 里与 less / sass 编译插件有关的设置；每次重新读取，开发中修改了也能生效 */
   get styleSetting(): StyleSetting {
     return readStyleSetting(readJsonFile(path.join(this.projectPath, 'project.config.json'))?.setting);

@@ -112,6 +112,8 @@ export interface DevServerOptions {
    * 要先登录开发者工具，会真实请求微信
    */
   devtoolsLogin?: boolean;
+  /** 请求微信开发者工具为此项目开启的自动化端口，实际端口以工具返回为准 */
+  devtoolsPort?: number;
   /**
    * 把浏览器里的报错打印到终端：'errors' 转发运行时错误和未实现 API 的提醒，'all' 再加上 console.warn / console.error。
    * 默认不转发；命令行默认 'errors'，检测到编程助手时 'all'
@@ -190,6 +192,9 @@ export class DevServer {
       this.logger.warn(`[wxa-runner] 基础库 ${this.baseLib.version} 高于已验证的版本范围，可能无法正常运行`);
     }
     this.devtoolsLogin = options.devtoolsLogin === true;
+    if (this.devtoolsLogin && this.project.runtimeAppid === 'touristappid') {
+      throw new Error('--devtools-login 需要有效的 AppID，请检查 project.config.json，并用有开发者权限的账号登录微信开发者工具');
+    }
     // 有生效的 ext.json 就是三方平台代开发：运行时 appid 用授权方，登录、插件、账号信息都跟着走
     if (this.project.activeExtJson()) {
       const projectAppid = this.project.appid;
@@ -202,7 +207,11 @@ export class DevServer {
     // 模拟器按 ext.json 的 extAppid 运行，它自己调 wx.login 拿到的 code 就属于授权方；
     // 反过来用服务商账号新建 appid 为授权方的项目，开发者工具会以「登录用户不是该小程序的开发者」拒绝
     this.devtools = this.devtoolsLogin
-      ? devtoolsSession(this.project.projectPath, this.logger, { simulatorLogin: this.project.activeExtJson() !== null })
+      ? devtoolsSession(this.project.devtoolsProjectPath, this.logger, {
+          appid: this.project.runtimeAppid,
+          autoPort: options.devtoolsPort,
+          simulatorLogin: this.project.activeExtJson() !== null
+        })
       : null;
     this.ticketSource = this.devtools?.findTicket ?? null;
     this.plugins = new PluginStore(this.ticketSource && new WechatDevClient(this.project.runtimeAppid, this.ticketSource), this.logger);
@@ -247,7 +256,8 @@ export class DevServer {
       .map(net => `http://${net!.address}:${port}`);
   }
 
-  async start(): Promise<string> {
+  /** 初始化项目独有的 HTTP、WebSocket 和文件监听，监听端口由入口决定。 */
+  async prepare(): Promise<http.Server> {
     // 等文件监听就绪再构建：uni-app 等构建工具写出首轮产物就启动开发服务器，其余文件还在陆续写入。
     // 就绪前写入的文件构建时能读到，之后写入的由监听触发重新编译
     if (this.options.watch !== false) await this.startWatching();
@@ -282,6 +292,11 @@ export class DevServer {
       }
     });
 
+    return server;
+  }
+
+  async start(): Promise<string> {
+    const server = await this.prepare();
     const host = this.options.host || 'localhost';
     let port: number;
     try {
@@ -293,7 +308,12 @@ export class DevServer {
     }
     this.server = server;
     this.lanAccess = LOCAL_HOST_OF_ANY_ADDRESS.has(host);
-    this.address = `http://${LOCAL_HOST_OF_ANY_ADDRESS.get(host) ?? host}:${port}`;
+    this.onListening(`http://${LOCAL_HOST_OF_ANY_ADDRESS.get(host) ?? host}:${port}`);
+    return this.address;
+  }
+
+  onListening(url: string) {
+    this.address = url;
 
     // 启动时先取一次：新版开发者工具要先为项目开启自动化接口，第一次 wx.login 就不用等；不可用时在终端提示原因
     this.ticketSource?.()
@@ -301,9 +321,8 @@ export class DevServer {
       .catch(error => {
         // 微信后台不给这个 appid 票据时取不到是常态，wx.login 会退回模拟器并在那时提示一次，不必报成「暂不可用」
         if (error instanceof TicketNotAllowed && this.devtools?.loginCode) return;
-        this.logger.warn(`[wxa-runner] 开发者工具的登录态暂不可用（--devtools-login）：${error.message}`);
+        this.logger.warn(`[wxa-runner] 开发者工具的登录态暂不可用（${this.project.runtimeAppid}，--devtools-login）：${error.message}`);
       });
-    return this.address;
   }
 
   async close() {
@@ -325,8 +344,19 @@ export class DevServer {
 
   private createApp(): Express {
     const app = express();
+    const registeredAppid = this.project.runtimeAppid;
     const root = this.project.root;
     const noStore = (res: Response) => res.setHeader('Cache-Control', 'no-store');
+
+    // ext.json 热更新不能让旧域名切到另一项目的会话或登录接口。
+    app.use(['/__wxa__/app-info.json', '/__wxa__/session', '/__wxa__/api'], (req, res, next) => {
+      if (req.hostname?.endsWith('.localhost') && this.project.runtimeAppid !== registeredAppid) {
+        const error = '项目 AppID 已变化，请重新启动预览';
+        res.status(409).json({ appid: registeredAppid, device: this.device, buildError: error, error });
+        return;
+      }
+      next();
+    });
 
     for (const { path: mountPath, handler } of this.middlewares) {
       app.use(mountPath, (req, res, next) => handler(req, res, next));
@@ -532,6 +562,7 @@ export class DevServer {
       app.use(
         '/__wxa__/api',
         devtoolsLoginRouter(this.project.appid, this.devtools.findTicket, this.devtools.loginCode, {
+          projectHost: `${registeredAppid.toLowerCase()}.localhost`,
           simulatorLogin: this.project.activeExtJson() !== null
         })
       );

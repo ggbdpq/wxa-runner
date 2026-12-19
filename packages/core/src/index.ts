@@ -5,6 +5,7 @@
  */
 
 export { DevServer, DEFAULT_DEVICE, findRuntimeDir, listen, LOCAL_HOST_OF_ANY_ADDRESS } from './server/DevServer';
+export { startProjects } from './server/multiProject';
 export { pullDevtoolsStorage } from './server/developerTicket';
 export {
   clearSessionStorage,

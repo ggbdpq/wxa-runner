@@ -24,7 +24,7 @@ import { DeveloperTicket, findDeveloperTicket, findElectronDevtoolsCli, TICKET_E
 export type TicketSource = () => Promise<DeveloperTicket | null>;
 
 /** 自动化接口的惯用端口；被占用时开发者工具会换一个，以命令行返回的为准 */
-const AUTO_PORT = 9420;
+export const AUTO_PORT = 9420;
 /** 开发者工具没在运行时命令行要先启动它，项目窗口还可能在等用户确认信任 */
 const CLI_TIMEOUT = 60_000;
 /**
@@ -47,6 +47,9 @@ export interface DevtoolsSession {
 }
 
 export interface DevtoolsSessionOptions {
+  /** 预览的运行时 AppID。自动化端口可能被另一个项目窗口接管。 */
+  appid?: string;
+  autoPort?: number;
   /**
    * 三方平台代开发（有生效的 ext.json）：wx.login 一律让模拟器出 code，不用 jslogin。
    * 项目 appid 是服务商的模板 appid，jslogin 产出的 code 换不了授权方的登录态
@@ -68,8 +71,8 @@ export function devtoolsSession(projectPath: string, logger: Pick<Console, 'log'
   // 同时发起的几次请求共用一次开启；失败了下次请求再试，用户改好设置后不用重启
   const startOnce = () => {
     if (!automatorPort) {
-      const starting = startAutomation(cli, projectPath).then(port => {
-        logger.log(`[wxa-runner] --devtools-login：已在微信开发者工具里为项目开启自动化接口（端口 ${port}），ticket 从开发者工具实时获取`);
+      const starting = startAutomation(cli, projectPath, options).then(port => {
+        logger.log(`[wxa-runner] --devtools-login：已连接微信开发者工具（${options.appid ?? projectPath}，端口 ${port}）`);
         return port;
       });
       starting.catch(() => {
@@ -92,15 +95,21 @@ export function devtoolsSession(projectPath: string, logger: Pick<Console, 'log'
     }
   };
 
+  const inProject = <T>(run: (port: number) => Promise<T>) =>
+    withRestart(port => onceWindowReady(async () => {
+      await checkWindow(port, options.appid);
+      return run(port);
+    }, projectPath));
+
   // 退回模拟器取 code 是静默的，不说一声用户会奇怪为什么 wx.login 行、手机号不行
   let loginCodeNoticed = false;
   return {
     findTicket: async () => {
       if (process.env[TICKET_ENV]) return { newticket: process.env[TICKET_ENV] };
-      return withRestart(port => onceWindowReady(() => requestTicket(port), projectPath));
+      return inProject(requestTicket);
     },
     loginCode: async () => {
-      const code = await withRestart(port => onceWindowReady(() => requestLoginCode(port), projectPath));
+      const code = await inProject(requestLoginCode);
       if (!loginCodeNoticed) {
         loginCodeNoticed = true;
         logger.log(
@@ -150,9 +159,19 @@ async function onceWindowReady<T>(run: () => Promise<T>, projectPath: string): P
  *
  * @returns 自动化接口的端口
  */
-async function startAutomation(cli: string, projectPath: string): Promise<number> {
+async function startAutomation(cli: string, projectPath: string, options: DevtoolsSessionOptions): Promise<number> {
+  // 已运行的窗口再次 agent start 可能报 runtimeid 错误。只复用目标 AppID 的指定端口。
+  const preferred = options.autoPort ?? AUTO_PORT;
+  if (options.appid) {
+    try {
+      await checkWindow(preferred, options.appid);
+      return preferred;
+    } catch {
+      // 端口未开或已属于其它项目，由工具为当前项目分配端口，随后再次核对 AppID。
+    }
+  }
   // 开发者工具设了「CLI 访问令牌」时，命令行自己从继承的环境变量 WECHAT_DEVTOOLS_CLI_TOKEN 读取
-  const stdout = await runCli(cli, ['agent', 'start', '--project', projectPath, '--auto-port', String(AUTO_PORT), '--lang', 'zh']);
+  const stdout = await runCli(cli, ['agent', 'start', '--project', projectPath, '--auto-port', String(preferred), '--lang', 'zh']);
   // 成功时最后打印一段 JSON；失败时退出码多半还是 0，错误以 [error] 开头打印
   let autoPort = NaN;
   try {
@@ -160,12 +179,17 @@ async function startAutomation(cli: string, projectPath: string): Promise<number
   } catch {
     // 没有 JSON，从输出里找原因
   }
-  if (Number.isInteger(autoPort) && autoPort > 0) return autoPort;
+  // Windows 2.02 已打开的项目可能以 code 10 报告原端口。复用前必须能核对窗口 AppID。
+  if (!autoPort && options.appid) autoPort = Number(stdout.match(/automator server already started on port (\d+)/)?.[1]);
+  if (Number.isInteger(autoPort) && autoPort > 0 && autoPort <= 65535) return autoPort;
 
   if (stdout.includes('服务端口已关闭')) {
     throw new Error('微信开发者工具的服务端口已关闭，请在开发者工具「设置 → 安全设置」里开启服务端口');
   }
-  throw new Error(`微信开发者工具没能为项目开启自动化接口：${cliErrorMessage(stdout)}`);
+  if (stdout.includes('cant find runtimeid')) {
+    throw new Error(`微信开发者工具找不到项目运行环境，请打开 ${projectPath}，确认 AppID 和开发者权限，等模拟器编译完成后重试`);
+  }
+  throw new Error(`微信开发者工具没能为项目 ${projectPath} 开启自动化接口：${cliErrorMessage(stdout)}`);
 }
 
 /** @returns 命令行的标准输出；命令行退出码不为 0 时也返回，由调用方从输出里找原因 */
@@ -237,10 +261,20 @@ function sendCommand(port: number, method: string, params: object, timeout: numb
   });
 }
 
+/** 不能仅凭端口判断项目。取票据、模拟器登录和拉取 Storage 都要核对实际窗口。 */
+async function checkWindow(port: number, appid?: string) {
+  if (!appid) return;
+  const info = await sendCommand(port, 'App.callWxMethod', { method: 'getAccountInfoSync', args: [] }, AUTOMATOR_TIMEOUT);
+  const actual = info.result?.miniProgram?.appId;
+  if (actual !== appid) {
+    throw new Error(`微信开发者工具窗口 AppID 不匹配：预期 ${appid}，端口 ${port} 返回 ${actual || '空'}。请打开对应项目，确认已登录且有开发者权限`);
+  }
+}
+
 /** 通过自动化协议取开发者工具当前的 ticket */
 async function requestTicket(port: number): Promise<DeveloperTicket> {
   const result = await sendCommand(port, 'Tool.getTicket', {}, AUTOMATOR_TIMEOUT);
-  if (typeof result.ticket !== 'string') throw new Error('微信开发者工具没有返回登录票据');
+  if (typeof result.ticket !== 'string' || !result.ticket) throw new Error('微信开发者工具没有返回登录票据，请检查是否已登录并开启「允许获取工具登录票据」');
   return { newticket: result.ticket, expiredAt: result.expiredTime };
 }
 
@@ -261,15 +295,16 @@ async function requestLoginCode(port: number): Promise<string> {
 }
 
 /** 通过自动化协议读取开发者工具模拟器里的全部 s0 Storage，保留原生 JS 类型 */
-export async function pullDevtoolsStorage(projectPath: string, logger: Pick<Console, 'log'> = console): Promise<Record<string, unknown>> {
+export async function pullDevtoolsStorage(projectPath: string, logger: Pick<Console, 'log'> = console, options: DevtoolsSessionOptions = {}): Promise<Record<string, unknown>> {
   const cli = findElectronDevtoolsCli();
   if (!cli) {
     throw new Error('需要新版微信开发者工具（Electron）才能通过自动化接口拉取 Storage，请确认已安装微信开发者工具或设置 WXA_DEVTOOLS_PATH');
   }
-  const port = await startAutomation(cli, projectPath);
+  const port = await startAutomation(cli, projectPath, options);
   logger.log(`[wxa-runner] 已连接微信开发者工具自动化接口（端口 ${port}），正在读取 Storage`);
 
   return onceWindowReady(async () => {
+    await checkWindow(port, options.appid);
     const info = await sendCommand(port, 'App.callWxMethod', { method: 'getStorageInfoSync', args: [] }, LOGIN_TIMEOUT);
     const keys: string[] = Array.isArray(info.result?.keys) ? info.result.keys : [];
     const storage: Record<string, unknown> = {};

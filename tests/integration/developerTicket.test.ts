@@ -208,6 +208,26 @@ async function serveDevtoolsLogin(projectPath: string) {
 }
 
 describe('新版开发者工具（Electron）', () => {
+  it('复用工具报告的项目端口，每次取票据前核对窗口 AppID，换错项目时拒绝登录', async () => {
+    const devtools = installDevtools('electron');
+    let appId = 'wx-first';
+    let requests = 0;
+    const automator = await startAutomator(method => {
+      if (method === 'App.callWxMethod') return { result: { result: { miniProgram: { appId } } } };
+      requests++;
+      return currentTicket('live');
+    });
+    devtools.reply(`[error] { message: 'Error: automator server already started on port ${automator.port} (code 10)' }`);
+    const preferred = await startAutomator(() => ({ result: { result: { miniProgram: { appId: 'wx-other' } } } }));
+    const session = devtoolsSession(createProject({}), SILENT, { appid: appId, autoPort: preferred.port });
+    await expect(session.findTicket()).resolves.toMatchObject({ newticket: 'live' });
+    expect(devtools.calls()[0]).toContain(String(preferred.port));
+    appId = 'wx-other';
+    await expect(session.findTicket()).rejects.toThrow(/AppID.*wx-first.*wx-other/);
+    await expect(session.loginCode!()).rejects.toThrow(/AppID.*wx-first.*wx-other/);
+    expect(requests).toBe(1);
+  });
+
   it('开发者用开发者工具当前的 ticket 换到 code，不用磁盘上残留的旧 ticket', async () => {
     // Given 磁盘上有旧版开发者工具留下的 ticket，正在运行的开发者工具里当前的是另一个
     useHome(homeWithSavedTicket('saved-on-disk'));

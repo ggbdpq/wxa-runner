@@ -34,7 +34,7 @@ let ticket: DeveloperTicket | null = null;
 
 beforeAll(async () => {
   const app = express();
-  app.use('/__wxa__/api', devtoolsLoginRouter('wx-app', () => ticket));
+  app.use('/__wxa__/api', devtoolsLoginRouter('wx-app', () => ticket, null, { projectHost: 'wx-app.localhost' }));
   server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   port = (server.address() as AddressInfo).port;
@@ -88,6 +88,15 @@ describe('开发者工具登录态的接口', () => {
     expect(JSON.parse(init.body as string)).toEqual({ scope: ['snsapi_base'] });
   });
 
+  it('真实登录拒绝模拟 code，并提示检查开发者工具的 mock', async () => {
+    ticket = { newticket: 't' };
+    stubWechat({ baseresponse: { errcode: 0 }, code: 'wxa_mock_code_probe' });
+    const result = await post('/login');
+    expect(result.status).toBe(500);
+    expect(result.body.error).toContain('模拟');
+    expect(result.body.code).toBeUndefined();
+  });
+
   it('手机号：按 jsgetuserwxphone 的响应格式解析，data 原样转交给基础库', async () => {
     ticket = { newticket: 't', expiredAt: LATER };
     stubWechat({ BaseResponse: { Ret: 0, ErrMsg: { String: '' } }, jsapi_baseresponse: { errcode: 0 }, data: PHONE_DATA });
@@ -96,6 +105,14 @@ describe('开发者工具登录态的接口', () => {
     expect(status).toBe(200);
     expect(body).toEqual({ data: PHONE_DATA, encryptedData: 'nW3E', iv: 'A44H' });
     expect(JSON.parse(body.data).code).toBe('bb2730');
+  });
+
+  it('无开发者权限时保留微信错误码和处理提示，拒绝其它项目的 Host', async () => {
+    ticket = { newticket: 't' };
+    const request = stubWechat({ baseresponse: { errcode: 85023 } });
+    expect((await post('/login', { host: `wx-other.localhost:${port}` })).status).toBe(403);
+    expect(request).not.toHaveBeenCalled();
+    expect((await post('/login', { host: `wx-app.localhost:${port}` })).body.error).toMatch(/85023.*不是该小程序的开发者/);
   });
 
   it('微信返回错误码时说明原因和处理办法', async () => {

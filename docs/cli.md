@@ -16,7 +16,7 @@ description: wxa-runner 命令行：dev 启动开发服务器的选项（端口�
 ## wxa-runner dev
 
 ```bash
-wxa-runner dev [项目目录] [选项]
+wxa-runner dev [项目目录...] [选项]
 ```
 
 `[项目目录]` 是小程序目录：原生项目的 `project.config.json` 所在目录，或 uni-app、Taro 等框架编译出的 `mp-weixin` 目录。[配置文件](#配置文件)里写了 `project` 时可以不写。
@@ -24,11 +24,14 @@ wxa-runner dev [项目目录] [选项]
 | 选项 | 默认值 | 作用 |
 | --- | --- | --- |
 | `-c, --config <文件>` | 自动查找 | [配置文件](#配置文件)，路径相对当前目录。不指定时使用当前目录下的 `wxa.config.ts` / `.mts` / `.js` / `.mjs` / `.cjs` |
-| `-p, --port <端口>` | `3000` | 端口号。默认端口被占用时自动换用后面的端口 |
+| `-p, --port <端口>` | `3000` | 省略时从 3000 顺延。显式指定的端口被占用时启动失败 |
 | `--host [地址]` | `localhost` | 监听地址。只写 `--host` 时开放局域网访问 |
 | `-b, --baselib <版本>` | 最新的兼容版本 | 基础库版本，见 [wxa-runner baselib](#wxa-runner-baselib) |
 | `--setup <文件>` | 自动查找 | 小程序启动前执行的 [setup 文件](./setup.md)，路径相对当前目录。不指定时使用项目目录下的 `wxa.setup.ts` / `.js` / `.mjs` |
 | `--no-setup` | | 不执行 setup 文件 |
+| `--session [profile]` | `default` | 按运行时 AppID 读取[会话文件](#会话文件) |
+| `--no-session` | | 禁用会话文件 |
+| `--pull-devtools-storage` | | 单项目启动前从开发者工具覆盖当前会话的 Storage |
 | `--no-watch` | | 不监听文件变化、不热更新，运行环境与真机一致。跑测试时用 |
 | `-o, --open` | | 启动后打开浏览器 |
 | `--forward-console` | 检测到编程助手时开启 | `console.warn` / `console.error` 也转发到终端，见[报错转发到终端](#报错转发到终端) |
@@ -55,6 +58,46 @@ wxa-runner dev . --no-watch --port 3000
 wxa-runner dev . --host
 ```
 
+### 本机同时预览多个项目
+
+以下是本机 fork 的用法。没有把 fork 安装到 PATH 时，在 fork 根目录运行本地入口。框架项目先构建，核对每个 `dist/app.json` 里的页面路径和 `dist/project.config.json` 里的 AppID。
+
+```bash
+# 单项目仍可在业务仓目录执行 wxa-runner dev dist/ --port 3000
+node packages/cli/bin/wxa-runner.js dev ../first/dist ../second/dist --port 3000 --host localhost --devtools-login
+```
+
+打开项目选择页 `http://localhost:3000/`，按目录名和 AppID 选择项目。也能直接打开 `http://<appid>.localhost:3000/?path=pages/detail/index&id=1`，把 `<appid>` 换成终端打印的 AppID。选择页上的 `?path=` 和页面参数也会传给选中的项目。刷新保留域名和参数，路径不存在时沿用单项目的默认入口。切换项目时回到选择页，也可以同时打开两个标签页。
+
+- 多项目仅监听 `127.0.0.1`。用能将 `*.localhost` 解析到回环地址的浏览器，本机用 Chrome 验证。缺少 AppID、使用游客 AppID 或重复登记同一 AppID 时启动失败。改了 AppID 后重新启动。
+- 一个端口按请求的 Host 把 HTTP 和 WebSocket 交给各自的 `DevServer`。每个项目保留自己的构建器、基础库、setup、文件监听、浏览器存储和开发者工具连接。共享一个可切换的 `MiniProgram` 会让已有标签页的后续请求和热更新跟着切换。
+- `--devtools-login` 对所有项目生效，具体要求见[开发者工具登录](./devtools-login.md)。省略时默认模拟登录。`--no-session` 只关闭会话文件注入和保存，浏览器已存的数据仍在。
+- 各项目自动查找自己目录里的 `wxa.setup.*`。需要不同文件或基础库时，在业务仓外放一份配置，用 `wxa-runner dev -c ./wxa.config.mjs` 启动。多项目不能共用一个顶层 `--setup <文件>`。`--no-setup` 和命令行的 `--baselib` 对所有项目生效。
+
+```js
+// wxa.config.mjs，路径相对这个文件
+export default {
+  port: 3000,
+  devtoolsLogin: true,
+  projects: [
+    { project: './first/dist', baselib: '3.7.0', setup: './first.setup.js' },
+    { project: './second/dist', setup: false }
+  ]
+};
+```
+
+### 会话文件
+
+默认使用 `~/.wxa-runner/storage/<appid>/default.json`。浏览器启动时先恢复会话，再执行 setup 和 `App.onLaunch`。各项目单独运行下面的命令，`pull` 会覆盖指定项目、指定 profile 的会话文件。多项目启动不批量拉取。
+
+```bash
+wxa-runner session list ./dist
+wxa-runner session pull ./dist --profile local
+wxa-runner dev ./dist --session local --devtools-login
+```
+
+`session pull` 从对应项目的开发者工具窗口复制 Storage。它不会调用 `wx.login`，也不会刷新业务登录态。会话文件可能包含敏感数据，请留在本机，不要放进仓库。
+
 ### 配置文件
 
 项目里长期不变的参数写在当前目录的 `wxa.config.ts`（也可以是 `.mts` / `.js` / `.mjs` / `.cjs`）里，默认导出一个普通对象，不用引入 wxa-runner：
@@ -76,6 +119,8 @@ export default {
 | 配置项 | 对应的命令行参数 | 作用 |
 | --- | --- | --- |
 | `project` | `[项目目录]` | 小程序目录 |
+| `projects` | `[项目目录...]` | [多项目列表](#本机同时预览多个项目)，与 `project` 二选一。命令行给出目录时使用命令行的列表 |
+| `session` | `--session` / `--no-session` | 会话名，`false` 时禁用 |
 | `port` | `--port` | 端口号 |
 | `host` | `--host` | 监听地址，`true` 时开放局域网访问 |
 | `open` | `--open` | 启动后打开浏览器 |

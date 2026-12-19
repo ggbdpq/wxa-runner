@@ -20,10 +20,10 @@ program
   .version(require('../package.json').version);
 
 program
-  .command('dev [project-path]')
-  .description('启动开发服务器（项目目录也可以写在配置文件 wxa.config.ts / .js 里）')
+  .command('dev [project-path...]')
+  .description('启动开发服务器，多个项目目录在本机同一端口按 AppID 预览')
   .option('-c, --config <file>', '配置文件（默认使用当前目录下的 wxa.config.ts / .mts / .js / .mjs / .cjs），命令行参数优先')
-  .option('-p, --port <port>', '端口号（默认 3000，被占用时换用后面空闲的端口）')
+  .option('-p, --port <port>', '端口号（省略时从 3000 顺延，指定端口被占用时启动失败）')
   .option('--host [host]', '监听地址，不带值时监听所有地址，局域网也能访问', 'localhost')
   .option('-b, --baselib <version>', '基础库版本（默认使用本机已安装的最新兼容版本）')
   .option('--setup <file>', '小程序启动前执行的 setup 文件（默认使用项目目录下的 wxa.setup.ts / .js / .mjs）')
@@ -39,10 +39,11 @@ program
   .option('--extension <module>', '加载开发服务器扩展（npm 包名或文件路径），可以写多次', (value, previous) => [...previous, value], [])
   // 改在配置文件里写 webViewWindow，下个版本移除
   .addOption(new Option('--webview-window').hideHelp())
-  .action(async (projectPath, options, command) => {
+  .action(async (projectPaths, options, command) => {
     const {
       DEFAULT_SESSION_PROFILE,
       DevServer,
+      startProjects,
       MiniProgram,
       findConfigFile,
       loadConfigFile,
@@ -55,77 +56,92 @@ program
       if (options.config && !require('fs').existsSync(configFile)) throw new Error(`找不到配置文件：${configFile}`);
       const config = configFile ? await loadConfigFile(configFile, message => console.warn(chalk.yellow(message))) : {};
       // 命令行写了的参数优先，其次是配置文件，最后是命令行的默认值
-      const option = key => (command.getOptionValueSource(key) === 'cli' ? options[key] : config[key] ?? options[key]);
+      const option = (key, item) => command.getOptionValueSource(key) === 'cli' ? options[key] : item?.[key] ?? config[key] ?? options[key];
 
-      const resolvedProjectPath = projectPath ? path.resolve(projectPath) : config.project;
-      if (!resolvedProjectPath) throw new Error('缺少项目目录：写在命令行，如 wxa-runner dev .，或在配置文件 wxa.config.ts 里写 project');
+      const projects = projectPaths.length
+        ? projectPaths.map(project => ({ project: path.resolve(project) }))
+        : config.projects ?? (config.project ? [{ project: config.project }] : []);
+      const multi = projects.length > 1;
+      if (multi && typeof option('setup') === 'string') throw new Error('多项目请分别在 projects 中指定 setup，或使用各项目目录下的 wxa.setup 文件');
+      if (multi && options.pullDevtoolsStorage) throw new Error('多项目请按项目执行 session pull，避免批量覆盖已有会话');
+      if (!projects.length) throw new Error('缺少项目目录：写在命令行，如 wxa-runner dev .，或在配置文件 wxa.config.ts 里写 project');
       if (options.webviewWindow) console.warn(chalk.yellow('--webview-window 下个版本移除，请改在配置文件 wxa.config.ts 里写 webViewWindow: true'));
 
       const rawSession = option('session');
       const session = rawSession === false ? false : typeof rawSession === 'string' && rawSession ? rawSession : DEFAULT_SESSION_PROFILE;
       if (options.pullDevtoolsStorage) {
         if (session === false) throw new Error('--pull-devtools-storage 不能和 --no-session 同时使用');
-        const project = new MiniProgram(resolvedProjectPath);
-        const pulled = await pullDevtoolsStorage(project.projectPath, console);
+        const project = new MiniProgram(projects[0].project);
+        const pulled = await pullDevtoolsStorage(project.devtoolsProjectPath, console, { appid: project.runtimeAppid });
         const saved = writeSessionStorage(project.runtimeAppid, pulled, { profile: session, source: 'devtools' });
         console.log(chalk.green(`  已从开发者工具同步 ${saved.keys.length} 项 Storage → 会话 ${saved.profile}（${saved.file}）`));
       }
 
-      const extensions = [];
-      for (const [i, extension] of (config.extensions ?? []).entries()) {
-        extensions.push(typeof extension === 'string'
-          ? await loadExtension(extension, resolvedProjectPath, path.dirname(configFile))
-          : checkExtension(typeof extension === 'function' ? extension() : extension, `配置文件 extensions 的第 ${i + 1} 项`));
-      }
-      for (const name of options.extension) extensions.push(await loadExtension(name, resolvedProjectPath));
       const forward = await resolveForwardConsole(option('forwardConsole'));
       const port = option('port');
       const host = option('host');
-      const server = new DevServer({
-        projectPath: resolvedProjectPath,
-        extensions,
-        port: port === undefined ? undefined : parseInt(port, 10),
-        host: host === true ? '0.0.0.0' : host,
-        baseLibVersion: option('baselib'),
-        setup: option('setup'),
-        session,
-        watch: option('watch'),
-        pageTransition: config.pageTransition,
-        devtoolsLogin: option('devtoolsLogin'),
-        forwardConsole: forward.mode,
-        webViewWindow: options.webviewWindow || config.webViewWindow
-      });
-      const url = await server.start();
+      const serverOptions = [];
+      for (const item of projects) {
+        const resolvedProjectPath = item.project;
+        const extensions = [];
+        for (const [i, extension] of (config.extensions ?? []).entries()) {
+          extensions.push(typeof extension === 'string'
+            ? await loadExtension(extension, resolvedProjectPath, path.dirname(configFile))
+            : checkExtension(typeof extension === 'function' ? extension() : extension, `配置文件 extensions 的第 ${i + 1} 项`));
+        }
+        for (const name of options.extension) extensions.push(await loadExtension(name, resolvedProjectPath));
+        serverOptions.push({
+          projectPath: resolvedProjectPath,
+          extensions,
+          port: port === undefined ? undefined : parseInt(port, 10),
+          host: host === true ? '0.0.0.0' : host,
+          baseLibVersion: option('baselib', item),
+          setup: option('setup', item),
+          session,
+          watch: option('watch'),
+          pageTransition: config.pageTransition,
+          devtoolsLogin: option('devtoolsLogin'),
+          forwardConsole: forward.mode,
+          webViewWindow: options.webviewWindow || config.webViewWindow
+        });
+      }
+
+      const preview = multi ? await startProjects(serverOptions) : new DevServer(serverOptions[0]);
+      const url = multi ? preview.url : await preview.start();
 
       console.log('');
       console.log(chalk.green('  wxa-runner 已启动'));
       console.log(`  地址      ${chalk.cyan(url)}`);
-      server.extensionEntries.forEach(entry => console.log(`  ${bannerLabel(entry.label)}${chalk.cyan(url + entry.path)}`));
-      const networkUrls = server.networkUrls;
-      if (networkUrls.length === 0) {
+      const networkUrls = preview.networkUrls ?? [];
+      if (!multi && networkUrls.length === 0) {
         console.log(`  局域网    ${chalk.gray('加 --host 开放局域网访问')}`);
       }
       networkUrls.forEach((networkUrl, i) => console.log(`  ${i === 0 ? '局域网' : '      '}    ${chalk.cyan(networkUrl)}`));
       console.log(`  控制台    ${describeForwardConsole(forward)}`);
       if (configFile) console.log(`  配置      ${configFile}`);
-      console.log(`  项目      ${server.project.root}`);
-      if (server.project.activeExtJson()) {
-        console.log(`  模式      ${chalk.cyan('三方平台代开发')}（ext.json，授权方 ${server.project.runtimeAppid}）`);
-      }
-      console.log(`  基础库    ${server.baseLib.version}${server.baseLib.source === 'bundled' ? '（内置）' : ''}`);
-      if (server.setupFile) console.log(`  setup     ${server.setupFile}`);
-      const sessionSummary = server.sessionSummary();
-      if (sessionSummary) {
-        console.log(`  会话      ${sessionSummary.profile}（${sessionSummary.keys} 项，${sessionSummary.file}）`);
-      } else if (server.sessionProfile === null) {
-        console.log(`  会话      ${chalk.gray('已禁用（--no-session）')}`);
+      for (const server of multi ? preview.projects : [preview]) {
+        if (multi) console.log(`  预览      ${chalk.cyan(server.url + '/')}`);
+        server.extensionEntries.forEach(entry => console.log(`  ${bannerLabel(entry.label)}${chalk.cyan(server.url + entry.path)}`));
+        console.log(`  项目      ${server.project.root}`);
+        console.log(`  微信登录  ${server.project.runtimeAppid} · ${option('devtoolsLogin') ? '开发者工具（--devtools-login）' : '默认模拟 code，真实登录请加 --devtools-login'}`);
+        if (server.project.activeExtJson()) {
+          console.log(`  模式      ${chalk.cyan('三方平台代开发')}（ext.json，授权方 ${server.project.runtimeAppid}）`);
+        }
+        console.log(`  基础库    ${server.baseLib.version}${server.baseLib.source === 'bundled' ? '（内置）' : ''}`);
+        if (server.setupFile) console.log(`  setup     ${server.setupFile}`);
+        const sessionSummary = server.sessionSummary();
+        if (sessionSummary) {
+          console.log(`  会话      ${sessionSummary.profile}（${sessionSummary.keys} 项，${sessionSummary.file}）`);
+        } else if (server.sessionProfile === null) {
+          console.log(`  会话      ${chalk.gray('已禁用（--no-session）')}`);
+        }
       }
       console.log('');
 
       // 有扩展页面时打开第一个：扩展页面通常把小程序嵌在里面
-      if (option('open')) openBrowser(url + (server.extensionEntries[0]?.path ?? ''));
+      if (option('open')) openBrowser(url + (preview.extensionEntries?.[0]?.path ?? ''));
 
-      const shutdown = () => server.close().then(() => process.exit(0));
+      const shutdown = () => preview.close().then(() => process.exit(0));
       process.on('SIGINT', shutdown);
       process.on('SIGTERM', shutdown);
     } catch (error) {
@@ -258,7 +274,7 @@ sessionCmd
     const { MiniProgram, pullDevtoolsStorage, writeSessionStorage } = require('@open-wxa/wxa-runner-core');
     try {
       const project = new MiniProgram(path.resolve(projectPath));
-      const storage = await pullDevtoolsStorage(project.projectPath, console);
+      const storage = await pullDevtoolsStorage(project.devtoolsProjectPath, console, { appid: project.runtimeAppid });
       const saved = writeSessionStorage(project.runtimeAppid, storage, { profile: options.profile, source: 'devtools' });
       console.log(`${chalk.green('✓')} 已保存 ${saved.keys.length} 项 Storage（appid: ${project.runtimeAppid}，会话: ${saved.profile}）`);
       console.log(`  路径  ${chalk.cyan(saved.file)}`);

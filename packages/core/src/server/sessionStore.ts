@@ -125,7 +125,7 @@ export function listSessionProfiles(appid: string, baseDir?: string): SessionPro
  */
 export function sessionRouter(appid: string, profile: string, options: { baseDir?: string } = {}): Router {
   const router = express.Router();
-  router.use(createLoopbackGuard('会话接口只允许本机访问'));
+  router.use(createLoopbackGuard('会话接口只允许本机访问', `${appid.toLowerCase()}.localhost`));
 
   router.get('/', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');

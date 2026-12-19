@@ -36,26 +36,31 @@ export function devtoolsLoginRouter(
   appid: string,
   findTicket: FindTicket = findDeveloperTicket,
   loginCode?: (() => Promise<string>) | null,
-  options: { simulatorLogin?: boolean } = {}
+  options: { simulatorLogin?: boolean; projectHost?: string } = {}
 ): Router {
   const wechat = new WechatDevClient(appid, findTicket);
   const router = express.Router();
-  router.use(onlyLoopback);
+  router.use(createLoopbackGuard('开发者登录态接口只允许本机访问', options.projectHost));
+
+  function loginResult(code: unknown) {
+    if (typeof code !== 'string' || !code) throw new Error('微信登录失败：微信没有返回 code');
+    if (code.startsWith('wxa_mock_code_')) throw new Error('微信登录失败：收到模拟 code，请关闭开发者工具的 wx.login mock');
+    return { code };
+  }
 
   router.post('/login', respond(async () => {
     if (loginCode && options.simulatorLogin) {
       // 代开发模式只认模拟器的 code：jslogin 产出的 code 属于模板 appid，换不了授权方登录态，
       // 退回去还会把模拟器真正的错误吞掉，不如直接把原因报出来
-      return { code: await loginCode() };
+      return loginResult(await loginCode());
     }
     try {
       const body = requireOk(await wechat.postJson('wxa-dev-logic/jslogin', { scope: ['snsapi_base'] }), '微信登录失败');
-      if (!body.code) throw new Error('微信登录失败：微信没有返回 code');
-      return { code: body.code };
+      return loginResult(body.code);
     } catch (error) {
       // 只有取不到 ticket 这一种情况才换路；别的失败（账号不是开发者、网络不通）原因照旧报出来
       if (!loginCode || !(error instanceof TicketNotAllowed)) throw error;
-      return { code: await loginCode() };
+      return loginResult(await loginCode());
     }
   }));
 
@@ -100,18 +105,17 @@ export function devtoolsLoginRouter(
   return router;
 }
 
-export function createLoopbackGuard(message: string) {
+export function createLoopbackGuard(message: string, projectHost?: string) {
   return (req: Request, res: Response, next: NextFunction) => {
     // req.hostname 去掉端口时能正确处理 IPv6 的 [::1]:3000
-    if (!LOOPBACK_ADDRESSES.includes(req.socket.remoteAddress || '') || !LOOPBACK_HOSTS.includes(req.hostname)) {
+    const localHost = LOOPBACK_HOSTS.includes(req.hostname) || (projectHost && req.hostname === projectHost);
+    if (!LOOPBACK_ADDRESSES.includes(req.socket.remoteAddress || '') || !localHost) {
       res.status(403).json({ error: message });
       return;
     }
     next();
   };
 }
-
-const onlyLoopback = createLoopbackGuard('开发者登录态接口只允许本机访问');
 
 function respond(action: (req: Request) => Promise<object>) {
   return async (req: Request, res: Response) => {

@@ -11,6 +11,9 @@
 
 import { ChildProcess, spawn } from 'child_process';
 import fs from 'fs';
+import http from 'http';
+import { once } from 'events';
+import { WebSocket } from 'ws';
 import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createProject, EXAMPLES, hasToolchain, REPO_ROOT } from '../helpers';
@@ -25,7 +28,7 @@ const running: ChildProcess[] = [];
 
 const SHOWCASE = path.join(EXAMPLES, 'showcase');
 
-/** 启动 showcase 的 dev，返回启动信息（打印到基础库那一行为止） */
+/** 启动 showcase 的 dev，返回完整启动信息 */
 function startDev(args: string[], env: Record<string, string> = {}, cwd?: string): Promise<string> {
   return runDev([SHOWCASE, '--no-watch', '--port', '0', ...args], env, cwd);
 }
@@ -42,7 +45,7 @@ function runDev(args: string[], env: Record<string, string> = {}, cwd?: string):
     let output = '';
     child.stdout.on('data', chunk => {
       output += chunk;
-      if (output.includes('基础库')) resolve(output);
+      if (/基础库[\s\S]*\r?\n\r?\n/.test(output)) resolve(output);
     });
     child.stderr.on('data', chunk => (output += chunk));
     child.on('exit', code => reject(new Error(`dev 退出了（${code}）：\n${output}`)));
@@ -53,6 +56,101 @@ const consoleLine = (banner: string) => banner.split('\n').find(line => line.tri
 
 afterEach(() => {
   running.splice(0).forEach(child => child.kill());
+});
+
+describe.skipIf(!ready)('wxa-runner dev 多项目', () => {
+  const project = (appid: string) => createProject({
+    'project.config.json': { appid },
+    'app.json': { pages: ['index'] },
+    'app.js': 'App({})',
+    'index.js': 'Page({})',
+    'index.wxml': '<view />',
+    'index.wxss': 'view { color: red }',
+    'wxa.setup.js': `export default { storage: { owner: '${appid}' } }`
+  });
+
+  it('同一端口按 Host 分发项目、会话、setup 和热更新，拒绝未知项目和跨源访问', async () => {
+    const first = project('wx-first');
+    const second = project('wx-second');
+    const sessionDir = createProject({ 'wx-first/default.json': { storage: { marker: 1 } } });
+    const banner = await runDev([first, second, '--port', '0'], { WXA_SESSION_DIR: sessionDir });
+    const port = Number(/http:\/\/localhost:(\d+)/.exec(banner)?.[1]);
+    const get = (host: string, url: string, origin?: string) => new Promise<string>((resolve, reject) => {
+      const headers = { host: `${host}.localhost:${port}`, ...(origin && { origin }) };
+      http.get({ host: '127.0.0.1', port, path: url, headers }, res => {
+        let body = '';
+        res.on('data', chunk => (body += chunk));
+        res.on('end', () => resolve(res.statusCode === 200 ? body : String(res.statusCode)));
+      }).on('error', reject);
+    });
+
+    const index = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+    for (const id of ['wx-first', 'wx-second']) {
+      expect(index).toContain(`http://${id}.localhost:${port}/`);
+      expect(JSON.parse(await get(id, '/__wxa__/app-info.json')).appid).toBe(id);
+      expect(await get(id, '/__wxa__/setup.js')).toContain(id);
+    }
+    expect(JSON.parse(await get('wx-first', '/__wxa__/session')).storage).toEqual({ marker: 1 });
+    expect(JSON.parse(await get('wx-second', '/__wxa__/session')).storage).toBeNull();
+    expect(await get('unknown', '/__wxa__/session')).toBe('403');
+    expect(await get('wx-first', '/__wxa__/session', `http://wx-second.localhost:${port}`)).toBe('403');
+
+    const picker = await (await fetch(`http://127.0.0.1:${port}/?path=index&id=1`)).text();
+    expect(picker).toContain(`http://wx-second.localhost:${port}/?path=index&amp;id=1`);
+
+    const sockets = ['wx-first', 'wx-second'].map(id => new WebSocket(`ws://127.0.0.1:${port}/__wxa__/ws`, {
+      headers: { host: `${id}.localhost:${port}` }
+    }));
+    try {
+      await Promise.all(sockets.map(socket => once(socket, 'open')));
+      const messages: string[] = [];
+      sockets[1].on('message', data => messages.push(String(data)));
+      const hot = once(sockets[0], 'message');
+      fs.writeFileSync(path.join(first, 'index.wxss'), 'view { color: blue }');
+      expect(JSON.parse(String((await hot)[0])).type).toBe('hot');
+      await new Promise(resolve => setTimeout(resolve, 200));
+      expect(messages).toEqual([]);
+
+      fs.writeFileSync(path.join(second, 'ext.json'), JSON.stringify({ extEnable: true, extAppid: 'wx-first' }));
+      expect(await get('wx-second', '/__wxa__/session')).toBe('409');
+    } finally {
+      sockets.forEach(socket => socket.terminate());
+    }
+  });
+
+  it('配置文件分别解析项目和 setup', async () => {
+    const cwd = createProject({
+      'config/wxa.config.mjs': `export default {
+        projects: [{ project: '../first', setup: './first.js' }, { project: '../second', setup: false }],
+        watch: false, port: 0
+      }`,
+      'config/first.js': 'export default {}',
+      'first/project.config.json': { appid: 'wx-first' },
+      'first/app.json': { pages: ['index'] },
+      'first/app.js': 'App({})',
+      'first/index.wxml': '<view />',
+      'first/index.js': 'Page({})',
+      'second/project.config.json': { appid: 'wx-second' },
+      'second/app.json': { pages: ['index'] },
+      'second/app.js': 'App({})',
+      'second/index.wxml': '<view />',
+      'second/index.js': 'Page({})'
+    });
+    const banner = await runDev(['-c', 'config/wxa.config.mjs'], {}, cwd);
+    expect(banner).not.toContain('编译失败');
+    expect(banner).toContain('wx-first.localhost');
+    expect(banner).toContain('wx-second.localhost');
+    expect(banner).toContain(path.join('config', 'first.js'));
+  });
+
+  it('访客 AppID 不能启动真实登录', async () => {
+    await expect(runDev([project('touristappid'), '--devtools-login', '--port', '0'])).rejects.toThrow(/AppID.*开发者/);
+  });
+
+  it('拒绝重复 AppID 和非回环监听', async () => {
+    await expect(runDev([project('wx-a'), project('wx-a')])).rejects.toThrow('重复');
+    await expect(runDev([project('wx-a'), project('wx-b'), '--host'])).rejects.toThrow('回环');
+  });
 });
 
 describe.skipIf(!ready)('wxa-runner dev：转发浏览器的控制台输出', () => {
