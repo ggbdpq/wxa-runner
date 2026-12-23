@@ -164,7 +164,8 @@ export class AppBuilder {
         return `console.error(${JSON.stringify(message)});\n`;
       }
     }
-    return `define(${JSON.stringify(id)}, function(${MODULE_PARAMS}){${code}\n});\n`;
+    // 在外层屏蔽浏览器全局变量，模块自己的 const confirm 等声明留在独立的函数作用域。
+    return `define(${JSON.stringify(id)}, function(${MODULE_PARAMS}){return (function(require, module, exports){${code}\n}).apply(this, arguments);});\n`;
   }
 
   private async doBuild(): Promise<BuildResult> {

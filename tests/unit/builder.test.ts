@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import vm from 'vm';
 import { describe, expect, it } from 'vitest';
 import { AppBuilder, rewriteSafeAreaInsets, toJs } from '../../packages/core/src/project/AppBuilder';
 import { MiniProgram } from '../../packages/core/src/project/MiniProgram';
@@ -23,6 +24,23 @@ function demoProject() {
     'utils/util.js': "module.exports = { hi: () => 'hi' }",
     'utils/esm.js': "import { hi } from './util';\nexport const twice = () => hi() + hi();\n",
     'utils/broken-esm.js': 'export const = 1;',
+    // Taro 的 CSS Modules 产物（如 const confirm = "index-module__confirm___2V-j0"）与包装函数屏蔽的全局变量同名
+    'utils/shadow-const.js':
+      'const confirm = "c", history = "h", location = "l", screen = "s", window = "w";\nmodule.exports = [confirm, history, location, screen, window];',
+    'utils/shadow-let.js':
+      'let confirm = "c", history = "h", location = "l", screen = "s", window = "w";\nmodule.exports = [confirm, history, location, screen, window];',
+    'utils/shadow-class.js':
+      'class confirm {}\nclass history {}\nclass location {}\nclass screen {}\nclass window {}\nmodule.exports = [confirm, history, location, screen, window].map(c => typeof c);',
+    'utils/shadow-esm.js': 'const confirm = "index-module__confirm___2V-j0";\nexport default { confirm };\n',
+    'utils/semantics.js': [
+      '"use strict";',
+      'let strict = false;',
+      'try { undeclared = 1; } catch (e) { strict = true; }',
+      'module.exports = { strict, self: this, args: arguments.length, same: exports === module.exports, req: typeof require, globals: [typeof window, typeof confirm, typeof alert] };',
+      'return;',
+      'module.exports = null;'
+    ].join('\n'),
+    'utils/throws.js': 'const confirm = 1;\nlet history = 2;\nthrow new Error("boom");',
     // 压缩成一行的 SDK，export 不在行首
     'utils/minified-esm.js': 'const hi=function(){return"hi"};export default hi;',
     'utils/minified-esm-braces.js': 'function a(){return 1}export{a as one};',
@@ -33,6 +51,34 @@ function demoProject() {
 describe('JS 模块包装', () => {
   const root = demoProject();
   const builder = new AppBuilder(new MiniProgram(root));
+
+  it.each(['const', 'let'])('模块用 %s 声明与屏蔽的浏览器全局变量同名的变量', kind => {
+    expect(runModule(builder.getModuleScript(`utils/shadow-${kind}.js`))).toEqual(['c', 'h', 'l', 's', 'w']);
+  });
+
+  it('模块用 class 声明、ESM 转换后的模块声明与屏蔽的全局变量同名的变量', () => {
+    expect(runModule(builder.getModuleScript('utils/shadow-class.js'))).toEqual(Array(5).fill('function'));
+    expect(runModule(builder.getModuleScript('utils/shadow-esm.js')).default).toEqual({ confirm: 'index-module__confirm___2V-j0' });
+  });
+
+  it('包装后保留严格模式、this、arguments、require/module/exports 和顶层 return，未声明的浏览器全局仍被屏蔽', () => {
+    const self = {};
+    const result = runModule(builder.getModuleScript('utils/semantics.js'), self);
+    expect(result).toEqual({ strict: true, self, args: 3, same: true, req: 'function', globals: ['undefined', 'undefined', 'undefined'] });
+  });
+
+  it('模块抛错时堆栈里的行号与源文件一致', () => {
+    let factory: Function = () => undefined;
+    vm.runInNewContext(
+      builder.getModuleScript('utils/throws.js'),
+      { define: (_id: string, fn: Function) => (factory = fn) },
+      { filename: 'throws.js' }
+    );
+    const module = { exports: {} };
+    expect(() => factory(() => ({}), module, module.exports)).toThrow(
+      expect.objectContaining({ stack: expect.stringMatching(/throws\.js:3:/) })
+    );
+  });
 
   it('CommonJS 文件原样包进 define，首行与包装头同一行，行号保持一致', () => {
     const script = builder.getModuleScript('pages/a/a.js');
@@ -64,10 +110,19 @@ describe('JS 模块包装', () => {
   });
 });
 
-/** 像逻辑层一样执行 define 包装好的模块，返回它的 module.exports */
-function runModule(script: string): any {
+/**
+ * 像逻辑层一样执行 define 包装好的模块，返回它的 module.exports。
+ * window、confirm、alert 作为外层的全局变量传入，检查包装函数仍把它们屏蔽掉
+ */
+function runModule(script: string, self?: object): any {
   const module = { exports: {} };
-  new Function('define', script)((_id: string, factory: Function) => factory(() => ({}), module, module.exports));
+  const define = (_id: string, factory: Function) => factory.call(self, () => ({}), module, module.exports);
+  new Function('define', 'window', 'confirm', 'alert', script)(
+    define,
+    {},
+    () => true,
+    () => undefined
+  );
   return module.exports;
 }
 
