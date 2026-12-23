@@ -33,9 +33,35 @@ const fs = require('fs');
 const path = require('path');
 fs.appendFileSync(path.join(__dirname, 'calls.log'), JSON.stringify(process.argv.slice(2)) + '\\n');
 const { stdout, exitCode } = JSON.parse(fs.readFileSync(path.join(__dirname, 'reply.json'), 'utf8'));
-process.stdout.write(stdout);
-process.exit(exitCode);
+let reply = stdout;
+if (Array.isArray(stdout)) {
+  reply = stdout.shift();
+  fs.writeFileSync(path.join(__dirname, 'reply.json'), JSON.stringify({ stdout, exitCode }));
+}
+// 对象形式分别给 stdout、stderr 和退出码：真实命令行的进度和 ✔ open 都写在 stderr
+if (typeof reply === 'object') {
+  setTimeout(() => {
+    process.stderr.write(reply.stderr ?? '');
+    process.stdout.write(reply.stdout ?? '');
+    process.exit(reply.exitCode ?? exitCode);
+  }, reply.delay ?? 0);
+} else {
+  process.stdout.write(reply);
+  process.exit(exitCode);
+}
 `;
+/** Windows 2.02.2608060 的 cli.bat 实测：进度、Node 的弃用警告都在 stderr，退出码 0 */
+const PROGRESS = `- 初始化
+
+(node:30496) [DEP0040] DeprecationWarning: The \`punycode\` module is deprecated. Please use a userland alternative instead.
+(Use \`微信开发者工具 --trace-deprecation ...\` to show where the warning was created)
+✔ IDE 已启动，HTTP 服务地址 http://127.0.0.1:40816
+- 准备中
+`;
+/** 命令行自己等 IDE 端口 30s 没等到：stderr 报初始化错误，stdout 为空，退出码 -1（取自官方 cli/index.js） */
+const IDE_PORT_TIMEOUT = { stderr: '- 初始化\n✖ 初始化错误: wait IDE port timeout, undefined\n', exitCode: -1 };
+/** delay：命令行过这么多毫秒才输出并退出，模拟卡在等待确认的弹窗 */
+type CliReply = string | { stdout?: string; stderr?: string; exitCode?: number; delay?: number };
 
 const agentStarted = (autoPort: number) => `{
   "command": "agent-start",
@@ -107,8 +133,8 @@ function installDevtools(kind: 'electron' | 'nw') {
   vi.stubEnv('WXA_DEVTOOLS_PATH', root);
 
   return {
-    /** 之后每次调用命令行都这样输出 */
-    reply(stdout: string, exitCode = 0) {
+    /** 字符串固定输出，数组按调用顺序输出 */
+    reply(stdout: CliReply | CliReply[], exitCode = 0) {
       fs.writeFileSync(path.join(dir, 'reply.json'), JSON.stringify({ stdout, exitCode }));
     },
     /** 每次调用命令行的参数 */
@@ -208,6 +234,174 @@ async function serveDevtoolsLogin(projectPath: string) {
 }
 
 describe('新版开发者工具（Electron）', () => {
+  it('冷启动找不到运行环境时只打开一次项目，并发请求共用一次重试', async () => {
+    const devtools = installDevtools('electron');
+    const project = createProject({});
+    devtools.reply(['[error] cant find runtimeid', '[info] opened', '[error] cant find runtimeid']);
+    const session = devtoolsSession(project, SILENT);
+    const results = await Promise.allSettled([session.findTicket(), session.findTicket()]);
+    expect(results.map(result => result.status)).toEqual(['rejected', 'rejected']);
+    expect(devtools.calls().map(args => args[0])).toEqual(['agent', 'open', 'agent']);
+    expect(devtools.calls()[1]).toContain(project);
+  });
+
+  it.each(['[error] cant find runtimeid', ''])('冷启动输出 %j 时自动打开项目，首次请求完成后复用连接', async first => {
+    const devtools = installDevtools('electron');
+    const automator = await startAutomator(() => currentTicket('live'));
+    devtools.reply([first, '[info] opened', agentStarted(automator.port)]);
+    const session = devtoolsSession(createProject({}), SILENT);
+    await expect(session.findTicket()).resolves.toMatchObject({ newticket: 'live' });
+    await expect(session.findTicket()).resolves.toMatchObject({ newticket: 'live' });
+    expect(devtools.calls().map(args => args[0])).toEqual(['agent', 'open', 'agent']);
+  });
+
+  it('IDE 服务端口连续超时后继续等待项目打开，再启动自动化', async () => {
+    const devtools = installDevtools('electron');
+    const automator = await startAutomator(() => currentTicket('live'));
+    devtools.reply(['', 'wait IDE port timeout', '', '[info] opened', agentStarted(automator.port)]);
+    const session = devtoolsSession(createProject({}), SILENT);
+    await expect(session.findTicket()).resolves.toMatchObject({ newticket: 'live' });
+    expect(devtools.calls().map(args => args[0])).toEqual(['agent', 'open', 'open', 'open', 'agent']);
+  });
+
+  it('端口先于模拟器就绪时等待窗口，不重复启动项目', async () => {
+    const devtools = installDevtools('electron');
+    let ready = false;
+    const automator = await startAutomator(method => {
+      if (method !== 'App.callWxMethod') return currentTicket('live');
+      if (!ready) {
+        ready = true;
+        return null;
+      }
+      return { result: { result: { miniProgram: { appId: 'wx-first' } } } };
+    });
+    const preferred = await startAutomator(() => ({ result: { result: { miniProgram: { appId: 'wx-other' } } } }));
+    devtools.reply(agentStarted(automator.port));
+    const session = devtoolsSession(createProject({}), SILENT, { appid: 'wx-first', autoPort: preferred.port });
+    await expect(session.findTicket()).resolves.toMatchObject({ newticket: 'live' });
+    expect(devtools.calls()).toHaveLength(1);
+  });
+
+  it.each([0, -1])('命令行等 IDE 端口超时（stderr，退出码 %i）时打开项目，stderr 报 open 成功后只打开一次', async exitCode => {
+    const devtools = installDevtools('electron');
+    const automator = await startAutomator(() => currentTicket('live'));
+    devtools.reply([
+      { ...IDE_PORT_TIMEOUT, exitCode },
+      { stderr: PROGRESS + '✔ open\n' },
+      { stdout: agentStarted(automator.port), stderr: PROGRESS }
+    ]);
+    const session = devtoolsSession(createProject({}), SILENT);
+    await expect(session.findTicket()).resolves.toMatchObject({ newticket: 'live' });
+    expect(devtools.calls().map(args => args[0])).toEqual(['agent', 'open', 'agent']);
+  });
+
+  it.each(['√', '✔', '✓'])('open 的成功标记 %s 只写在 stderr、stdout 为空时不再重复打开', async mark => {
+    const devtools = installDevtools('electron');
+    const automator = await startAutomator(() => currentTicket('live'));
+    devtools.reply(['', { stderr: `${PROGRESS}${mark} open\n` }, agentStarted(automator.port)]);
+    const session = devtoolsSession(createProject({}), SILENT);
+    await expect(session.findTicket()).resolves.toMatchObject({ newticket: 'live' });
+    expect(devtools.calls().map(args => args[0])).toEqual(['agent', 'open', 'agent']);
+  });
+
+  it('命令行一直没有输出时只重试有限次，然后报出原因', async () => {
+    const devtools = installDevtools('electron');
+    devtools.reply('');
+    const session = devtoolsSession(createProject({}), SILENT);
+    await expect(session.findTicket()).rejects.toThrow('命令行没有输出');
+    expect(devtools.calls().map(args => args[0])).toEqual(['agent', 'open', 'open', 'open', 'open', 'open', 'agent']);
+  });
+
+  it('命令行明确失败（如缺少访问令牌）时直接报原因，不打开项目重试', async () => {
+    const devtools = installDevtools('electron');
+    devtools.reply({ stderr: '- 初始化\n✖ 初始化错误: 需要 CLI 访问令牌\n', exitCode: -1 });
+    const session = devtoolsSession(createProject({}), SILENT);
+    await expect(session.findTicket()).rejects.toThrow('需要 CLI 访问令牌');
+    expect(devtools.calls().map(args => args[0])).toEqual(['agent']);
+  });
+
+  it('模拟器编译中先返回空 AppID，等到返回正确 AppID 后再取票据', async () => {
+    const devtools = installDevtools('electron');
+    let accountCalls = 0;
+    const automator = await startAutomator(method => {
+      if (method !== 'App.callWxMethod') return currentTicket('live');
+      return ++accountCalls <= 2 ? { result: { result: {} } } : { result: { result: { miniProgram: { appId: 'wx-first' } } } };
+    });
+    devtools.reply(agentStarted(automator.port));
+    const session = devtoolsSession(createProject({}), SILENT, { appid: 'wx-first', autoPort: automator.port });
+    await expect(session.findTicket()).resolves.toMatchObject({ newticket: 'live' });
+    // 第一次是复用前的探测，第二次在开启自动化后的就绪等待里
+    expect(devtools.calls()).toHaveLength(1);
+  });
+
+  it('模拟器一直不返回 AppID 时，等到连接时限后提示打开项目，不请求微信', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    cleanups.push(() => vi.useRealTimers());
+    const devtools = installDevtools('electron');
+    const automator = await startAutomator(method => {
+      // 每次查询都让时间过去 1 分钟，不用真等到时限
+      vi.setSystemTime(Date.now() + 60_000);
+      return method === 'App.callWxMethod' ? { result: { result: {} } } : currentTicket('live');
+    });
+    devtools.reply(agentStarted(automator.port));
+    const wechat = stubWechat();
+    const session = devtoolsSession(createProject({}), SILENT, { appid: 'wx-first', autoPort: automator.port });
+    await expect(session.findTicket()).rejects.toThrow('找不到项目窗口');
+    expect(wechat).toEqual([]);
+  });
+
+  it('模拟器先返回空 AppID、随后返回别的项目时，立即拒绝并说出实际 AppID', async () => {
+    const devtools = installDevtools('electron');
+    let accountCalls = 0;
+    const automator = await startAutomator(method => {
+      if (method !== 'App.callWxMethod') return currentTicket('live');
+      return { result: { result: ++accountCalls <= 2 ? {} : { miniProgram: { appId: 'wx-other' } } } };
+    });
+    devtools.reply(agentStarted(automator.port));
+    const session = devtoolsSession(createProject({}), SILENT, { appid: 'wx-first', autoPort: automator.port });
+    await expect(session.findTicket()).rejects.toThrow(/AppID.*wx-first.*wx-other/);
+    expect(accountCalls).toBe(3);
+  });
+
+  it('需要命令行时只提示一次正在连接，并发请求不重复提示；目标窗口已就绪时不提示', async () => {
+    const logs: string[] = [];
+    const logger = { log: (line: string) => logs.push(line) };
+    const devtools = installDevtools('electron');
+    let accountCalls = 0;
+    const automator = await startAutomator(method => {
+      if (method !== 'App.callWxMethod') return currentTicket('live');
+      // 第一次探测时窗口还没就绪，逼出命令行
+      return { result: { result: ++accountCalls === 1 ? {} : { miniProgram: { appId: 'wx-first' } } } };
+    });
+    devtools.reply(agentStarted(automator.port));
+    const cold = devtoolsSession(createProject({}), logger, { appid: 'wx-first', autoPort: automator.port });
+    await Promise.all([cold.findTicket(), cold.findTicket()]);
+    expect(logs.filter(line => line.includes('正在连接'))).toHaveLength(1);
+    expect(logs.filter(line => line.includes('已连接'))).toHaveLength(1);
+
+    logs.length = 0;
+    const warm = devtoolsSession(createProject({}), logger, { appid: 'wx-first', autoPort: automator.port });
+    await warm.findTicket();
+    expect(logs.some(line => line.includes('正在连接'))).toBe(false);
+    expect(devtools.calls()).toHaveLength(1);
+  });
+
+  it('开启自动化的总时限快用完时，命令行只能运行到时限，不再从头计时', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    cleanups.push(() => vi.useRealTimers());
+    const devtools = installDevtools('electron');
+    // 复用前的探测花掉了几乎全部时限，只剩 1s
+    const preferred = await startAutomator(() => {
+      vi.setSystemTime(Date.now() + 179_000);
+      return { result: { result: { miniProgram: { appId: 'wx-other' } } } };
+    });
+    devtools.reply({ stdout: agentStarted(1), delay: 10_000 });
+    const session = devtoolsSession(createProject({}), SILENT, { appid: 'wx-first', autoPort: preferred.port });
+    const started = performance.now();
+    await expect(session.findTicket()).rejects.toThrow('信任项目、扫码登录');
+    expect(performance.now() - started).toBeLessThan(8_000);
+  });
+
   it('复用工具报告的项目端口，每次取票据前核对窗口 AppID，换错项目时拒绝登录', async () => {
     const devtools = installDevtools('electron');
     let appId = 'wx-first';

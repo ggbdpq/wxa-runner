@@ -25,8 +25,11 @@ export type TicketSource = () => Promise<DeveloperTicket | null>;
 
 /** 自动化接口的惯用端口；被占用时开发者工具会换一个，以命令行返回的为准 */
 export const AUTO_PORT = 9420;
-/** 开发者工具没在运行时命令行要先启动它，项目窗口还可能在等用户确认信任 */
-const CLI_TIMEOUT = 60_000;
+/**
+ * 一次开启自动化（含启动开发者工具、打开项目、等模拟器编译出 AppID）的总时限，每次命令行调用只能用剩下的时间。
+ * Windows 冷启动实测约 35s；命令行自己等 IDE 端口 30s，超时后要再 open 一次；余下留给扫码、确认信任项目
+ */
+const START_TIMEOUT = 180_000;
 /**
  * 取 ticket 平时 10ms 左右，项目窗口刚打开时第一次约 1s。项目窗口被关掉后开发者工具的后台可能还在监听，
  * 请求不报错而是一直挂着，超时就当自动化接口失效，重新开启
@@ -71,7 +74,7 @@ export function devtoolsSession(projectPath: string, logger: Pick<Console, 'log'
   // 同时发起的几次请求共用一次开启；失败了下次请求再试，用户改好设置后不用重启
   const startOnce = () => {
     if (!automatorPort) {
-      const starting = startAutomation(cli, projectPath, options).then(port => {
+      const starting = startAutomation(cli, projectPath, options, logger).then(port => {
         logger.log(`[wxa-runner] --devtools-login：已连接微信开发者工具（${options.appid ?? projectPath}，端口 ${port}）`);
         return port;
       });
@@ -139,16 +142,22 @@ export class TicketNotAllowed extends Error {}
 /**
  * 开启自动化接口后项目窗口还要过一会儿才登记好，这之前取 ticket 和让模拟器调 wx.login 都报找不到窗口，等它就绪
  *
- * @throws 等过 WINDOW_TIMEOUT 还没就绪时，换成中文的处理办法；别的错误原样抛出
+ * @param startDeadline 开启自动化期间传入总时限；不传时是已连上后的检查，最多等 WINDOW_TIMEOUT
+ * @throws 到时限还没就绪时，换成中文的处理办法；别的错误原样抛出
  */
-async function onceWindowReady<T>(run: () => Promise<T>, projectPath: string): Promise<T> {
-  const deadline = Date.now() + WINDOW_TIMEOUT;
+async function onceWindowReady<T>(run: () => Promise<T>, projectPath: string, startDeadline?: number): Promise<T> {
+  const deadline = startDeadline ?? Date.now() + WINDOW_TIMEOUT;
   for (;;) {
     try {
       return await run();
     } catch (error) {
-      if (!(error instanceof WindowNotFound)) throw error;
-      if (Date.now() >= deadline) throw new Error(`微信开发者工具里找不到项目窗口，请在微信开发者工具里打开项目 ${projectPath}`);
+      // 刚开启自动化时模拟器还在编译，接口不响应也是没就绪；连上之后不响应才当作窗口被关掉
+      if (!(error instanceof WindowNotFound || (startDeadline && error instanceof AutomatorGone))) throw error;
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `微信开发者工具里找不到项目窗口，或模拟器还没编译完成，请在微信开发者工具里打开项目 ${projectPath}，确认已登录且有开发者权限`
+        );
+      }
       await sleep(WINDOW_RETRY_INTERVAL);
     }
   }
@@ -157,9 +166,16 @@ async function onceWindowReady<T>(run: () => Promise<T>, projectPath: string): P
 /**
  * 用开发者工具的命令行为项目开启自动化接口：开发者工具没在运行时启动它，项目窗口已经开着时复用
  *
+ * @param logger 要用命令行时说一声：冷启动要等几十秒，没有提示用户会重复点登录
  * @returns 自动化接口的端口
  */
-async function startAutomation(cli: string, projectPath: string, options: DevtoolsSessionOptions): Promise<number> {
+async function startAutomation(
+  cli: string,
+  projectPath: string,
+  options: DevtoolsSessionOptions,
+  logger: Pick<Console, 'log'>
+): Promise<number> {
+  const deadline = Date.now() + START_TIMEOUT;
   // 已运行的窗口再次 agent start 可能报 runtimeid 错误。只复用目标 AppID 的指定端口。
   const preferred = options.autoPort ?? AUTO_PORT;
   if (options.appid) {
@@ -170,8 +186,22 @@ async function startAutomation(cli: string, projectPath: string, options: Devtoo
       // 端口未开或已属于其它项目，由工具为当前项目分配端口，随后再次核对 AppID。
     }
   }
+  logger.log('[wxa-runner] --devtools-login：正在连接微信开发者工具，没运行时会先启动它，可能要等几十秒，期间请勿重复点击登录');
   // 开发者工具设了「CLI 访问令牌」时，命令行自己从继承的环境变量 WECHAT_DEVTOOLS_CLI_TOKEN 读取
-  const stdout = await runCli(cli, ['agent', 'start', '--project', projectPath, '--auto-port', String(preferred), '--lang', 'zh']);
+  const start = () => runCli(cli, ['agent', 'start', '--project', projectPath, '--auto-port', String(preferred), '--lang', 'zh'], deadline);
+  let stdout = await start();
+  // Windows 冷启动时 CLI 会在 IDE 就绪前退出。只等待项目打开，不重放业务请求。
+  const waiting = (output: string) => !output.trim() || output.includes('wait IDE port timeout');
+  if (waiting(stdout) || stdout.includes('cant find runtimeid')) {
+    const open = () => runCli(cli, ['open', '--project', projectPath, '--lang', 'zh'], deadline);
+    let opened = await open();
+    // 次数上限防止命令行立即返回空输出时空转
+    for (let attempt = 1; attempt < 5 && waiting(opened); attempt++) {
+      await sleep(1000);
+      opened = await open();
+    }
+    stdout = opened.includes('[error]') ? opened : await start();
+  }
   // 成功时最后打印一段 JSON；失败时退出码多半还是 0，错误以 [error] 开头打印
   let autoPort = NaN;
   try {
@@ -181,7 +211,11 @@ async function startAutomation(cli: string, projectPath: string, options: Devtoo
   }
   // Windows 2.02 已打开的项目可能以 code 10 报告原端口。复用前必须能核对窗口 AppID。
   if (!autoPort && options.appid) autoPort = Number(stdout.match(/automator server already started on port (\d+)/)?.[1]);
-  if (Number.isInteger(autoPort) && autoPort > 0 && autoPort <= 65535) return autoPort;
+  if (Number.isInteger(autoPort) && autoPort > 0 && autoPort <= 65535) {
+    // 端口可能先于模拟器就绪。只重试窗口检查，不能重复发起登录。
+    if (options.appid) await onceWindowReady(() => checkWindow(autoPort, options.appid), projectPath, deadline);
+    return autoPort;
+  }
 
   if (stdout.includes('服务端口已关闭')) {
     throw new Error('微信开发者工具的服务端口已关闭，请在开发者工具「设置 → 安全设置」里开启服务端口');
@@ -192,15 +226,26 @@ async function startAutomation(cli: string, projectPath: string, options: Devtoo
   throw new Error(`微信开发者工具没能为项目 ${projectPath} 开启自动化接口：${cliErrorMessage(stdout)}`);
 }
 
-/** @returns 命令行的标准输出；命令行退出码不为 0 时也返回，由调用方从输出里找原因 */
-function runCli(cli: string, args: string[]): Promise<string> {
+/**
+ * @param deadline 开启自动化的截止时间，命令行最多运行到这时
+ * @returns 命令行的标准输出；命令行退出码不为 0 时也返回，由调用方从输出里找原因
+ */
+function runCli(cli: string, args: string[], deadline: number): Promise<string> {
+  const timeout = deadline - Date.now();
+  if (timeout <= 0) return Promise.reject(cliTimeout());
   // Windows 上是 cli.bat，要经 cmd 运行，路径里常有空格（Program Files）
   const bat = cli.endsWith('.bat');
   const [file, fileArgs] = bat ? [`"${cli}"`, args.map(arg => `"${arg}"`)] : [cli, args];
   return new Promise((resolve, reject) => {
-    const child = execFile(file, fileArgs, { shell: bat, timeout: CLI_TIMEOUT, windowsHide: true }, (error, stdout) => {
+    const child = execFile(file, fileArgs, { shell: bat, timeout, windowsHide: true }, (error, stdout, stderr) => {
       if (error?.killed) {
-        reject(new Error(`微信开发者工具的命令行 ${CLI_TIMEOUT / 1000}s 内没有完成，请看开发者工具里是否有等待确认的弹窗（如信任项目、扫码登录）`));
+        reject(cliTimeout());
+      } else if (stderr.includes('wait IDE port timeout')) {
+        // 官方命令行等 IDE 端口 30s 没等到时以退出码 -1 退出，原因只在 stderr
+        resolve('wait IDE port timeout');
+      } else if (args[0] === 'open' && !error && /[√✔✓]\s*open\b/.test(stderr)) {
+        // open 成功时 stdout 为空，只在 stderr 打印 ✔ open，不认出来会当作还在启动而重复 open
+        resolve('opened');
       } else if (error && !stdout) {
         reject(new Error(`运行微信开发者工具的命令行失败：${error.message}`));
       } else {
@@ -209,6 +254,12 @@ function runCli(cli: string, args: string[]): Promise<string> {
     });
     child.stdin?.end();
   });
+}
+
+function cliTimeout(): Error {
+  return new Error(
+    `微信开发者工具 ${START_TIMEOUT / 1000}s 内没有为项目开启自动化接口，请看开发者工具里是否有等待确认的弹窗（如信任项目、扫码登录），处理后重试`
+  );
 }
 
 /**
@@ -266,8 +317,12 @@ async function checkWindow(port: number, appid?: string) {
   if (!appid) return;
   const info = await sendCommand(port, 'App.callWxMethod', { method: 'getAccountInfoSync', args: [] }, AUTOMATOR_TIMEOUT);
   const actual = info.result?.miniProgram?.appId;
+  // 编译完成前模拟器还没有 AppID，跟找不到窗口一样等它就绪；返回了别的 AppID 才是换错了项目
+  if (!actual) throw new WindowNotFound(`微信开发者工具的模拟器还没返回 AppID（端口 ${port}）`);
   if (actual !== appid) {
-    throw new Error(`微信开发者工具窗口 AppID 不匹配：预期 ${appid}，端口 ${port} 返回 ${actual || '空'}。请打开对应项目，确认已登录且有开发者权限`);
+    throw new Error(
+      `微信开发者工具窗口 AppID 不匹配：预期 ${appid}，端口 ${port} 返回 ${actual}。请打开对应项目，确认已登录且有开发者权限`
+    );
   }
 }
 
@@ -300,7 +355,7 @@ export async function pullDevtoolsStorage(projectPath: string, logger: Pick<Cons
   if (!cli) {
     throw new Error('需要新版微信开发者工具（Electron）才能通过自动化接口拉取 Storage，请确认已安装微信开发者工具或设置 WXA_DEVTOOLS_PATH');
   }
-  const port = await startAutomation(cli, projectPath, options);
+  const port = await startAutomation(cli, projectPath, options, logger);
   logger.log(`[wxa-runner] 已连接微信开发者工具自动化接口（端口 ${port}），正在读取 Storage`);
 
   return onceWindowReady(async () => {

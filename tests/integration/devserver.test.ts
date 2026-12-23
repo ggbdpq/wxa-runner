@@ -7,6 +7,7 @@ import { WebSocket } from 'ws';
 import { findBundledBaseLibRoot } from '../../packages/extractor/src/baselib';
 import { readRegionData } from '../../packages/extractor/src/devtools';
 import { DevServer } from '../../packages/core/src/server/DevServer';
+import * as developerTicket from '../../packages/core/src/server/developerTicket';
 import { createFakeVendorDir, FAKE_BASELIBS } from '../fakeBaseLib';
 import { createProject, EXAMPLES, hasToolchain, REPO_ROOT } from '../helpers';
 
@@ -14,6 +15,30 @@ const RUNTIME_DIR = path.join(REPO_ROOT, 'packages/core/dist/runtime');
 const ready = hasToolchain() && fs.existsSync(path.join(RUNTIME_DIR, 'host.js'));
 
 describe.skipIf(!ready)('DevServer', () => {
+  it('开启真实登录后，监听和访问首页不启动开发者工具，首次登录才请求连接', async () => {
+    const findTicket = vi.fn().mockRejectedValue(new Error('测试工具未登录'));
+    const session = vi.spyOn(developerTicket, 'devtoolsSession').mockReturnValue({ findTicket, loginCode: null });
+    const preview = new DevServer({
+      projectPath: path.join(EXAMPLES, 'showcase'),
+      port: 0,
+      watch: false,
+      runtimeDir: RUNTIME_DIR,
+      devtoolsLogin: true,
+      logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    try {
+      const url = await preview.start();
+      expect((await fetch(url)).ok).toBe(true);
+      expect(findTicket).not.toHaveBeenCalled();
+      const response = await fetch(url + '/__wxa__/api/login', { method: 'POST' });
+      expect(await response.json()).toEqual({ error: '测试工具未登录' });
+      expect(findTicket).toHaveBeenCalledTimes(1);
+    } finally {
+      session.mockRestore();
+      await preview.close();
+    }
+  });
+
   let server: DevServer;
   let base = '';
   const get = (url: string) => fetch(base + url);

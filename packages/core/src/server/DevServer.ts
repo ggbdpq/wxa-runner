@@ -46,11 +46,11 @@ import { ignoreConsoleHook, printBrowserReports } from './forwardConsole';
 import { handleProxy } from './proxy';
 import { createSocketProxy } from './socketProxy';
 import { planHotUpdate } from './hmr';
-import { DevtoolsSession, devtoolsSession, TicketNotAllowed, TicketSource } from './developerTicket';
+import { DevtoolsSession, devtoolsSession } from './developerTicket';
 import { AppBuild, PluginStore } from './plugins';
 import { devtoolsLoginRouter } from './devtoolsLogin';
 import { DEFAULT_SESSION_PROFILE, readSessionStorage, sessionFilePath, sessionRouter } from './sessionStore';
-import { requireUsableTicket, WechatDevClient } from './wechatDev';
+import { WechatDevClient } from './wechatDev';
 import { bundleSetup, collectSetupEnv, findSetupFile } from './setup';
 import { ProjectWatcher, watchProject } from './watcher';
 import { applyExtensions, DevServerExtension, ExtensionEntry } from './extensions';
@@ -167,7 +167,6 @@ export class DevServer {
   private readonly devtoolsLogin: boolean;
   /** 开启 --devtools-login 时才有 */
   private readonly devtools: DevtoolsSession | null;
-  private readonly ticketSource: TicketSource | null;
   private readonly plugins: PluginStore;
 
   /** 选项里直接给出的扩展点与各个扩展合并后的结果 */
@@ -213,8 +212,7 @@ export class DevServer {
           simulatorLogin: this.project.activeExtJson() !== null
         })
       : null;
-    this.ticketSource = this.devtools?.findTicket ?? null;
-    this.plugins = new PluginStore(this.ticketSource && new WechatDevClient(this.project.runtimeAppid, this.ticketSource), this.logger);
+    this.plugins = new PluginStore(this.devtools && new WechatDevClient(this.project.runtimeAppid, this.devtools.findTicket), this.logger);
     this.device = { ...DEFAULT_DEVICE, ...options.device };
     this.builder = new AppBuilder(this.project, { wxmlTransform: extended.wxmlTransform });
     this.setupFile = resolveSetupFile(options.setup, this.project.projectPath);
@@ -314,15 +312,6 @@ export class DevServer {
 
   onListening(url: string) {
     this.address = url;
-
-    // 启动时先取一次：新版开发者工具要先为项目开启自动化接口，第一次 wx.login 就不用等；不可用时在终端提示原因
-    this.ticketSource?.()
-      .then(requireUsableTicket)
-      .catch(error => {
-        // 微信后台不给这个 appid 票据时取不到是常态，wx.login 会退回模拟器并在那时提示一次，不必报成「暂不可用」
-        if (error instanceof TicketNotAllowed && this.devtools?.loginCode) return;
-        this.logger.warn(`[wxa-runner] 开发者工具的登录态暂不可用（${this.project.runtimeAppid}，--devtools-login）：${error.message}`);
-      });
   }
 
   async close() {
