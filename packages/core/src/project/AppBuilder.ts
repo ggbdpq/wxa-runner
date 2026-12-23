@@ -170,6 +170,12 @@ export class AppBuilder {
 
   private async doBuild(): Promise<BuildResult> {
     const start = Date.now();
+    const pending: Promise<unknown>[] = [];
+    function track<T>(task: Promise<T>) {
+      pending.push(task);
+      return task;
+    }
+
     const dirty = new Set(this.dirty);
     this.dirty.clear();
 
@@ -183,8 +189,8 @@ export class AppBuilder {
       this.project.applyExtPages(unitJson);
 
       const [wxml, wxss] = await Promise.all([
-        dirty.has('wxml') || !this.wxmlCache ? this.compileTemplates(units, unitJson) : this.wxmlCache,
-        dirty.has('wxss') || !this.wxssCache ? this.compileStyles(units) : this.wxssCache
+        dirty.has('wxml') || !this.wxmlCache ? this.compileTemplates(units, unitJson, track) : this.wxmlCache,
+        dirty.has('wxss') || !this.wxssCache ? track(this.compileStyles(units)) : this.wxssCache
       ]);
       this.wxmlCache = wxml;
       this.wxssCache = wxss;
@@ -221,13 +227,15 @@ export class AppBuilder {
       this.last = result;
       return result;
     } catch (error) {
+      // Windows 上编译进程会占用工作目录。先保留原始错误，等所有编译任务结束后再让调用方清理。
+      await Promise.allSettled(pending);
       // 构建失败时保留脏标记，下次请求重新尝试
       dirty.forEach(kind => this.dirty.add(kind));
       throw error;
     }
   }
 
-  private async compileTemplates(units: string[], unitJson: Map<string, any>) {
+  private async compileTemplates(units: string[], unitJson: Map<string, any>, track: <T>(task: Promise<T>) => Promise<T>) {
     const files = this.project.listFiles(['.wxml', '.wxs']).map(f => './' + f);
     const components: ComponentTags[] = units
       .filter(id => this.project.exists(id + '.wxml'))
@@ -238,8 +246,8 @@ export class AppBuilder {
 
     const cwd = this.wxmlMirror ? this.wxmlMirror.sync(this.project, files.map(file => file.slice(2))) : this.project.root;
     const [full, cut] = await Promise.all([
-      compileWxml({ cwd, files, components, cut: false }),
-      compileWxml({ cwd, files, components, cut: true })
+      track(compileWxml({ cwd, files, components, cut: false })),
+      track(compileWxml({ cwd, files, components, cut: true }))
     ]);
     // 只有渲染层的完整版带内联 style
     return { full: rewriteSafeAreaInsets(full), cut };
