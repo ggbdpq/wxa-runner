@@ -42,7 +42,8 @@ describe('配置文件 wxa.config.ts', () => {
         } satisfies WxaConfig;`
     });
     fs.mkdirSync(path.join(dir, 'node_modules'));
-    fs.symlinkSync(path.join(REPO_ROOT, 'packages/cli'), path.join(dir, 'node_modules/wxa-runner'), 'dir');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.symlinkSync(path.join(REPO_ROOT, 'packages/cli'), path.join(dir, 'node_modules/wxa-runner'), linkType);
 
     const result = spawnSync(process.execPath, [TSC, '--noEmit', '--strict', '--module', 'nodenext', '--moduleResolution', 'nodenext', '--target', 'es2022', 'wxa.config.ts'], {
       cwd: dir,
