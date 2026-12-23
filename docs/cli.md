@@ -25,12 +25,12 @@ wxa-runner dev [项目目录...] [选项]
 | --- | --- | --- |
 | `-c, --config <文件>` | 自动查找 | [配置文件](#配置文件)，路径相对当前目录。不指定时使用当前目录下的 `wxa.config.ts` / `.mts` / `.js` / `.mjs` / `.cjs` |
 | `-p, --port <端口>` | `3000` | 省略时从 3000 顺延。显式指定的端口被占用时启动失败 |
-| `--host [地址]` | `localhost` | 监听地址。只写 `--host` 时开放局域网访问 |
+| `--host [地址]` | `localhost` | 只写 `--host` 时开放局域网预览。[会话文件访问需单独授权](#局域网预览与会话授权) |
 | `-b, --baselib <版本>` | 最新的兼容版本 | 基础库版本，见 [wxa-runner baselib](#wxa-runner-baselib) |
 | `--setup <文件>` | 自动查找 | 小程序启动前执行的 [setup 文件](./setup.md)，路径相对当前目录。不指定时使用项目目录下的 `wxa.setup.ts` / `.js` / `.mjs` |
 | `--no-setup` | | 不执行 setup 文件 |
 | `--session [profile]` | `default` | 按运行时 AppID 读取[会话文件](#会话文件) |
-| `--no-session` | | 禁用会话文件 |
+| `--no-session` | | 关闭会话文件注入和保存，保留浏览器已有的 Storage |
 | `--pull-devtools-storage` | | 单项目启动前从开发者工具覆盖当前会话的 Storage |
 | `--no-watch` | | 不监听文件变化、不热更新，运行环境与真机一致。跑测试时用 |
 | `-o, --open` | | 启动后打开浏览器 |
@@ -54,8 +54,8 @@ wxa-runner dev . --baselib 3.5.8
 # 给测试用：不热更新，端口固定
 wxa-runner dev . --no-watch --port 3000
 
-# 开放局域网访问
-wxa-runner dev . --host
+# 单项目局域网预览，不加载会话文件和 setup
+wxa-runner dev . --host 0.0.0.0 --port 3000 --no-session --no-setup --no-forward-console
 ```
 
 ### 本机同时预览多个项目
@@ -88,7 +88,9 @@ export default {
 
 ### 会话文件
 
-默认使用 `~/.wxa-runner/storage/<appid>/default.json`。浏览器启动时先恢复会话，再执行 setup 和 `App.onLaunch`。各项目单独运行下面的命令，`pull` 会覆盖指定项目、指定 profile 的会话文件。多项目启动不批量拉取。
+默认使用 `~/.wxa-runner/storage/<appid>/default.json`。启用会话文件且浏览器有权读取时，启动时先恢复已有会话，再执行 setup 和 `App.onLaunch`。未授权的局域网客户端访问会话接口会收到 `403`，页面跳过会话恢复，仍可继续启动。
+
+各项目单独运行下面的命令，`pull` 会覆盖指定项目、指定 profile 的会话文件。多项目启动不批量拉取。
 
 ```bash
 wxa-runner session list ./dist
@@ -97,6 +99,35 @@ wxa-runner dev ./dist --session local --devtools-login
 ```
 
 `session pull` 从对应项目的开发者工具窗口复制 Storage。它不会调用 `wx.login`，也不会刷新业务登录态。会话文件可能包含敏感数据，请留在本机，不要放进仓库。
+
+### 局域网预览与会话授权
+
+**只给同事看页面**时，保持 `WXA_SESSION_LAN_IP` 未设置。确认单项目已编译，在项目目录运行上面的局域网预览命令。多项目模式仅监听本机。
+
+假设开发机的内网 IPv4 是 `192.168.1.10`，同事在同一可互通的网络中打开 `http://192.168.1.10:3000/`。Windows 上用 `ipconfig` 查看当前以太网或 Wi-Fi 地址。`0.0.0.0` 表示监听所有 IPv4 网卡，浏览器要填开发机的实际地址。任何能连到该端口的设备都可能访问页面，按公司网络策略限制访问范围，演示结束按 Ctrl+C 停止 Runner。
+
+**需要共享测试 Storage** 时，默认只有本机通过回环地址能访问会话文件。要额外允许一台设备，在启动 Runner 的终端设置**同事设备的内网 IPv4**。以下示例使用支持此变量的本地 fork，单独选择 `demo` 会话，只使用可共享的测试数据。
+
+```powershell
+$env:WXA_SESSION_LAN_IP = '192.168.1.20'
+wxa-runner dev . --host 0.0.0.0 --port 3000 --session demo --no-setup --no-forward-console
+```
+
+同事仍打开 `http://192.168.1.10:3000/`。`--no-session` 会关闭会话接口，即使设置了变量也无法访问。
+
+- 变量只接受一个 `10.0.0.0/8`、`172.16.0.0/12` 或 `192.168.0.0/16` 范围内的 IPv4 地址。填入网段、列表、`0.0.0.0` 或公网地址都不会授权。
+- 用开发机的内网 IPv4 和实际端口直接访问。服务端按连接来源判断，不采信代理转发头。`Host` 必须匹配服务端地址和端口，若有 `Origin`，必须与该 HTTP 地址同源。
+- 授权允许对当前会话的 `/__wxa__/session` **读取、覆盖和删除**。它不限制谁能看页面，也不开放仅限本机的[开发者工具登录接口](./devtools-login.md)。
+- HTTP 明文传输，IP 可能被重新分配。仅在可信内网临时使用，避免共享个人登录态或生产数据。要从空白浏览器状态开始，请用新的隐私窗口。
+
+**取消授权**时，先按 Ctrl+C 停止 Runner，在同一 PowerShell 窗口清除变量，再按需重启。只改变量不会影响已运行的进程。
+
+```powershell
+Remove-Item -LiteralPath Env:WXA_SESSION_LAN_IP -ErrorAction SilentlyContinue
+wxa-runner dev . --host 127.0.0.1 --port 3000
+```
+
+使用 Windows CMD 时，设置和清除变量分别用 `set "WXA_SESSION_LAN_IP=192.168.1.20"` 和 `set "WXA_SESSION_LAN_IP="`。若仍需共享页面，清除变量后重新运行带 `--no-session` 的预览命令。撤销不会删除客户端已保存的数据，也不会使业务登录态失效。
 
 ### 配置文件
 
@@ -177,6 +208,7 @@ Playwright 不读配置文件，开发服务器的参数写在 `playwright.confi
 
 | 变量 | 作用 |
 | --- | --- |
+| `WXA_SESSION_LAN_IP` | 默认仅本机可访问会话文件。填写一台客户端的内网 IPv4，见[局域网预览与会话授权](#局域网预览与会话授权) |
 | `WXA_BASELIB` | 没有用 `--baselib` 指定时使用的基础库版本 |
 | `WXA_DEVTOOLS_PATH` | 开发者工具不在默认位置时，指定安装目录（如 macOS 上的 `.app` 目录），新旧版本都可以 |
 | `WXA_VENDOR_DIR` | 指定基础库目录（开发者工具的 `WeappVendor`） |

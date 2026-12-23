@@ -604,6 +604,7 @@ WeixinJSBridge.invoke 的实现（宿主）     ← invoke / → callback       
 | `/__wxa__/tmp` | 临时文件：`POST ?type=png` 保存，返回可直接访问的地址；对该地址 `HEAD` 查大小、`DELETE` 删除；随服务器进程存在 |
 | `/__wxa__/region/<districts\|streets>` | 地区选择器用的行政区划数据，取自本机开发者工具 |
 | `/__wxa__/api/*` | `--devtools-login`：`wx.login` 的 code、手机号，服务市场、插件校验和插件信息的转发，只允许本机访问 |
+| `/__wxa__/session` | 读取、覆盖和删除当前会话的 Storage，默认仅限本机。单项目可通过 [`WXA_SESSION_LAN_IP`](./docs/cli.md#局域网预览与会话授权) 额外授权一个内网客户端 |
 | `/__wxa__/ws` | 文件变化通知：热更新（`hot`）、整页刷新（`reload`）、编译错误（`error`） |
 | 其他 | 小程序目录下的静态资源 |
 
