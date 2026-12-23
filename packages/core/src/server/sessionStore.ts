@@ -6,6 +6,7 @@
  */
 
 import fs from 'fs';
+import { isIPv4 } from 'net';
 import os from 'os';
 import path from 'path';
 import express, { Router } from 'express';
@@ -120,12 +121,30 @@ export function listSessionProfiles(appid: string, baseDir?: string): SessionPro
     });
 }
 
+function isLanIPv4(ip: string): boolean {
+  return isIPv4(ip) && /^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip);
+}
+
 /**
- * 挂在 /__wxa__/session 的本机读写接口，严格限制 onlyLoopback 防止局域网泄露会话凭证
+ * 会话读写默认只允许本机。仅在可信网络中为当前进程设置 WXA_SESSION_LAN_IP，指定一台客户端的内网 IPv4。
+ * 直接通过服务端内网 IP 访问，不信任代理转发头。开发者票据接口仍仅限本机。
  */
 export function sessionRouter(appid: string, profile: string, options: { baseDir?: string } = {}): Router {
   const router = express.Router();
-  router.use(createLoopbackGuard('会话接口只允许本机访问', `${appid.toLowerCase()}.localhost`));
+  const localOnly = createLoopbackGuard('会话接口只允许本机或已授权的局域网设备访问', `${appid.toLowerCase()}.localhost`);
+  const allowed = process.env.WXA_SESSION_LAN_IP;
+  router.use((req, res, next) => {
+    if (allowed && isLanIPv4(allowed)) {
+      const client = req.socket.remoteAddress?.replace(/^::ffff:/, '');
+      const server = req.socket.localAddress?.replace(/^::ffff:/, '') ?? '';
+      const host = req.socket.localPort === 80 ? server : `${server}:${req.socket.localPort}`;
+      const sameOrigin = req.headers.origin === undefined || req.headers.origin === `http://${host}`;
+      if (client === allowed && isLanIPv4(server) && req.headers.host === host && sameOrigin) {
+        return next();
+      }
+    }
+    return localOnly(req, res, next);
+  });
 
   router.get('/', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');

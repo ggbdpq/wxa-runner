@@ -48,7 +48,7 @@ async function main() {
 
 /**
  * 在 setup 和逻辑层创建前注入用户级会话 Storage（~/.wxa-runner/storage/<appid>/<profile>.json）。
- * 接口仅允许本机访问：局域网打开时返回 403，直接跳过不阻断启动
+ * 默认仅限本机，未通过 WXA_SESSION_LAN_IP 授权的局域网请求收到 403 时跳过预置。
  */
 async function applySessionStorage(host: Host, session: NonNullable<AppInfo['session']>): Promise<void> {
   try {

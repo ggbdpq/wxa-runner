@@ -66,16 +66,29 @@ describe('用户级会话 Storage 仓库', () => {
     expect(() => readSessionStorage('wx-demo', '../secret', baseDir)).toThrow('非法的会话名');
   });
 
-  it('HTTP 接口支持读写删除，并拦截非本机 Host 防 DNS rebinding', async () => {
+  it('HTTP 会话默认仅限本机，显式授权后只允许指定的内网客户端', async () => {
+    vi.stubEnv('WXA_SESSION_LAN_IP', '');
     const baseDir = createProject({});
     const app = express();
-    app.use('/__wxa__/session', sessionRouter('wx-demo', 'default', { baseDir }));
+    // 仅替换测试连接的地址，HTTP 请求仍走回环，不依赖真实网卡。
+    const serverIp = '192.168.1.10';
+    const clientIp = '192.168.1.20';
+    let peer = '';
+    app.use('/__wxa__/session', (req, res, next) => {
+      if (peer) {
+        Object.defineProperties(req.socket, {
+          remoteAddress: { value: peer, configurable: true },
+          localAddress: { value: serverIp, configurable: true }
+        });
+      }
+      sessionRouter('wx-demo', 'default', { baseDir })(req, res, next);
+    });
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
     cleanups.push(() => new Promise(resolve => server.close(resolve)));
     const { port } = server.address() as AddressInfo;
 
-    const request = (method: string, body?: object, host = `127.0.0.1:${port}`): Promise<{ status: number; body: any }> =>
+    const request = (method: string, body?: object, host = `127.0.0.1:${port}`, origin?: string): Promise<{ status: number; body: any }> =>
       new Promise((resolve, reject) => {
         const payload = body ? JSON.stringify(body) : undefined;
         const req = http.request(
@@ -86,6 +99,8 @@ describe('用户级会话 Storage 仓库', () => {
             method,
             headers: {
               Host: host,
+              Connection: 'close',
+              ...(origin ? { Origin: origin } : {}),
               ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {})
             }
           },
@@ -114,11 +129,32 @@ describe('用户级会话 Storage 仓库', () => {
     expect(fetched.body.storage).toEqual({ ENV_KEY: 1, isTest: true });
     expect(fetched.body.source).toBe('browser');
 
-    // 伪造 Host 头被 onlyLoopback 拦截
-    expect(await request('GET', undefined, `evil.example:${port}`)).toEqual({
-      status: 403,
-      body: { error: '会话接口只允许本机访问' }
-    });
+    const lanHost = `${serverIp}:${port}`;
+    expect((await request('GET', undefined, 'evil.example')).status).toBe(403);
+    expect((await request('GET', undefined, lanHost)).status).toBe(403);
+    expect((await request('GET', undefined, 'wx-demo.localhost')).status).toBe(200);
+    peer = clientIp;
+    for (const method of ['GET', 'POST', 'DELETE']) {
+      expect((await request(method, { storage: {} }, lanHost)).status).toBe(403);
+    }
+    vi.stubEnv('WXA_SESSION_LAN_IP', clientIp);
+    expect((await request('GET', undefined, 'evil.example')).status).toBe(403);
+    expect((await request('GET', undefined, lanHost, 'http://other.example')).status).toBe(403);
+    expect((await request('GET')).status).toBe(403);
+    expect(await request('GET', undefined, lanHost)).toEqual(fetched);
+    peer = `::ffff:${clientIp}`;
+    expect((await request('POST', { storage: { ENV_KEY: 2 } }, lanHost, `http://${lanHost}`)).status).toBe(200);
+    expect((await request('DELETE', undefined, lanHost)).status).toBe(200);
+    expect((await request('POST', { storage: { ENV_KEY: 2 } }, lanHost)).status).toBe(200);
+    peer = '192.168.1.21';
+    for (const method of ['GET', 'POST', 'DELETE']) {
+      expect((await request(method, { storage: {} }, lanHost)).status).toBe(403);
+    }
+    peer = '203.0.113.1';
+    vi.stubEnv('WXA_SESSION_LAN_IP', peer);
+    expect((await request('GET', undefined, lanHost)).status).toBe(403);
+    peer = '';
+    expect((await request('GET')).body.storage).toEqual({ ENV_KEY: 2 });
 
     const cleared = await request('DELETE');
     expect(cleared).toEqual({ status: 200, body: { profile: 'default', cleared: true } });
