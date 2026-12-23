@@ -7,7 +7,8 @@ const KEY = '__wxa_file_session__';
 export function fileSession(): string {
   let session = localStorage.getItem(KEY);
   if (!session) {
-    session = crypto.randomUUID();
+    // 局域网 HTTP 下可能没有 randomUUID，改用 16 字节随机数。
+    session = crypto.randomUUID?.() ?? [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
     localStorage.setItem(KEY, session);
   }
   return session;
