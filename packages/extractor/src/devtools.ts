@@ -94,7 +94,7 @@ export function findDevtoolsPackageDirs(): string[] {
   const found = collect(candidates);
   if (found.length > 0 || process.platform !== 'win32' || process.env.WXA_DEVTOOLS_PATH) return found;
 
-  // 自定义安装盘符（如 D:\DevTools\...）不在 ProgramFiles 下时，回退查注册表
+  // 自定义安装盘符（如 D:\Apps\...）不在 ProgramFiles 下时，回退查注册表
   for (const root of findWindowsRegistryDevtoolsDirs()) {
     candidates.push(...PACKAGE_LAYOUTS.map(layout => path.join(root, layout)));
   }

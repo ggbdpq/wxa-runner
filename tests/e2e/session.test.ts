@@ -22,9 +22,9 @@ function createSessionMiniProgram() {
 App({
   globalData: {},
   onLaunch() {
-    this.globalData.token = wx.getStorageSync('token-104');
-    this.globalData.envKey = wx.getStorageSync('ENV_KEY');
-    this.globalData.loggedIn = wx.getStorageSync('isFormLogin');
+    this.globalData.token = wx.getStorageSync('authToken');
+    this.globalData.envMode = wx.getStorageSync('envMode');
+    this.globalData.loggedIn = wx.getStorageSync('loggedIn');
   }
 });
 `,
@@ -35,12 +35,12 @@ Page({
   data: { status: '' },
   onLoad() {
     const g = getApp().globalData;
-    this.setData({ status: [g.token || 'guest', typeof g.envKey, String(g.envKey), typeof g.loggedIn, String(g.loggedIn)].join('|') });
+    this.setData({ status: [g.token || 'guest', typeof g.envMode, String(g.envMode), typeof g.loggedIn, String(g.loggedIn)].join('|') });
   },
   loginNow() {
-    wx.setStorageSync('token-104', 'saved-from-browser');
-    wx.setStorageSync('ENV_KEY', 2);
-    wx.setStorageSync('isFormLogin', true);
+    wx.setStorageSync('authToken', 'saved-from-browser');
+    wx.setStorageSync('envMode', 2);
+    wx.setStorageSync('loggedIn', true);
     this.setData({ status: 'updated' });
   }
 });
@@ -70,7 +70,7 @@ describe.skipIf(!e2eReady)('用户级会话 Storage 端到端', () => {
   it('预置的会话 Storage 在 App.onLaunch 前注入并保留原始类型，--no-session 时不注入', async () => {
     const projectPath = createSessionMiniProgram();
     const sessionDir = createProject({});
-    writeSessionStorage(APPID, { 'token-104': 'preset-tok', ENV_KEY: 1, isFormLogin: true }, { baseDir: sessionDir });
+    writeSessionStorage(APPID, { authToken: 'preset-tok', envMode: 1, loggedIn: true }, { baseDir: sessionDir });
 
     server = new DevServer({
       projectPath,
@@ -155,7 +155,7 @@ describe.skipIf(!e2eReady)('用户级会话 Storage 端到端', () => {
   it('未授权会话接口返回 403 时，跳过预置并隐藏工具栏「存会话」按钮', async () => {
     const projectPath = createSessionMiniProgram();
     const sessionDir = createProject({});
-    writeSessionStorage(APPID, { 'token-104': 'preset-tok', ENV_KEY: 1, isFormLogin: true }, { baseDir: sessionDir });
+    writeSessionStorage(APPID, { authToken: 'preset-tok', envMode: 1, loggedIn: true }, { baseDir: sessionDir });
 
     server = new DevServer({
       projectPath,

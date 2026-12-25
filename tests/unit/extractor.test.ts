@@ -247,13 +247,13 @@ describe('Windows 注册表开发者工具路径解析', () => {
   it('从 InstallLocation / DisplayIcon / UninstallString 提取去重后的安装目录', () => {
     const raw = [
       '',
-      '"D:\\DevTools\\IDE\\微信web开发者工具\\微信开发者工具.exe",0',
-      'D:\\DevTools\\IDE\\微信web开发者工具\\卸载微信开发者工具.exe',
+      '"D:\\Apps\\WeChatDevTools\\微信开发者工具.exe",0',
+      'D:\\Apps\\WeChatDevTools\\卸载微信开发者工具.exe',
       '  "E:\\WeChatDevTools"  '
     ].join('\r\n');
 
     expect(parseWindowsRegistryInstallDirs(raw)).toEqual([
-      'D:\\DevTools\\IDE\\微信web开发者工具',
+      'D:\\Apps\\WeChatDevTools',
       'E:\\WeChatDevTools'
     ]);
   });

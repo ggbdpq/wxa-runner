@@ -33,31 +33,31 @@ describe('用户级会话 Storage 仓库', () => {
   it('按 appid 和 profile 持久化并保留原始类型，支持列举和清除', () => {
     const baseDir = createProject({});
     const payload = {
-      ENV_KEY: 1,
+      envMode: 1,
       isTest: true,
-      isFormLogin: false,
+      loggedIn: false,
       identity: '5',
-      profile: { seniorId: 4900749414, tags: ['a', 'b'] }
+      profile: { userId: 1001, tags: ['a', 'b'] }
     };
 
-    const saved = writeSessionStorage('wx-demo', payload, { profile: 'itest', source: 'devtools', baseDir });
+    const saved = writeSessionStorage('wx-demo', payload, { profile: 'staging', source: 'devtools', baseDir });
     expect(saved.keys).toEqual(Object.keys(payload));
 
-    const loaded = readSessionStorage('wx-demo', 'itest', baseDir);
+    const loaded = readSessionStorage('wx-demo', 'staging', baseDir);
     expect(loaded).toMatchObject({
       appid: 'wx-demo',
-      profile: 'itest',
+      profile: 'staging',
       source: 'devtools',
       storage: payload
     });
 
     expect(listSessionProfiles('wx-demo', baseDir)).toEqual([
-      expect.objectContaining({ profile: 'itest', keys: 5, source: 'devtools' })
+      expect.objectContaining({ profile: 'staging', keys: 5, source: 'devtools' })
     ]);
 
-    expect(clearSessionStorage('wx-demo', 'itest', baseDir)).toBe(true);
-    expect(readSessionStorage('wx-demo', 'itest', baseDir)).toBeNull();
-    expect(clearSessionStorage('wx-demo', 'itest', baseDir)).toBe(false);
+    expect(clearSessionStorage('wx-demo', 'staging', baseDir)).toBe(true);
+    expect(readSessionStorage('wx-demo', 'staging', baseDir)).toBeNull();
+    expect(clearSessionStorage('wx-demo', 'staging', baseDir)).toBe(false);
   });
 
   it('拒绝非法 appid 或路径穿越会话名', () => {
@@ -120,13 +120,13 @@ describe('用户级会话 Storage 仓库', () => {
       body: { profile: 'default', storage: null, updatedAt: null, source: null }
     });
 
-    const saved = await request('POST', { storage: { ENV_KEY: 1, isTest: true } });
+    const saved = await request('POST', { storage: { envMode: 1, isTest: true } });
     expect(saved.status).toBe(200);
-    expect(saved.body.keys).toEqual(['ENV_KEY', 'isTest']);
+    expect(saved.body.keys).toEqual(['envMode', 'isTest']);
 
     const fetched = await request('GET');
     expect(fetched.status).toBe(200);
-    expect(fetched.body.storage).toEqual({ ENV_KEY: 1, isTest: true });
+    expect(fetched.body.storage).toEqual({ envMode: 1, isTest: true });
     expect(fetched.body.source).toBe('browser');
 
     const lanHost = `${serverIp}:${port}`;
@@ -143,9 +143,9 @@ describe('用户级会话 Storage 仓库', () => {
     expect((await request('GET')).status).toBe(403);
     expect(await request('GET', undefined, lanHost)).toEqual(fetched);
     peer = `::ffff:${clientIp}`;
-    expect((await request('POST', { storage: { ENV_KEY: 2 } }, lanHost, `http://${lanHost}`)).status).toBe(200);
+    expect((await request('POST', { storage: { envMode: 2 } }, lanHost, `http://${lanHost}`)).status).toBe(200);
     expect((await request('DELETE', undefined, lanHost)).status).toBe(200);
-    expect((await request('POST', { storage: { ENV_KEY: 2 } }, lanHost)).status).toBe(200);
+    expect((await request('POST', { storage: { envMode: 2 } }, lanHost)).status).toBe(200);
     peer = '192.168.1.21';
     for (const method of ['GET', 'POST', 'DELETE']) {
       expect((await request(method, { storage: {} }, lanHost)).status).toBe(403);
@@ -154,7 +154,7 @@ describe('用户级会话 Storage 仓库', () => {
     vi.stubEnv('WXA_SESSION_LAN_IP', peer);
     expect((await request('GET', undefined, lanHost)).status).toBe(403);
     peer = '';
-    expect((await request('GET')).body.storage).toEqual({ ENV_KEY: 2 });
+    expect((await request('GET')).body.storage).toEqual({ envMode: 2 });
 
     const cleared = await request('DELETE');
     expect(cleared).toEqual({ status: 200, body: { profile: 'default', cleared: true } });
@@ -192,8 +192,8 @@ process.exit(exitCode);
 
   it('通过 App.callWxMethod 批量拉取 Storage 并保留原生类型', async () => {
     const store: Record<string, unknown> = {
-      ENV_KEY: 1,
-      isFormLogin: true,
+      envMode: 1,
+      loggedIn: true,
       identity: '5',
       userMeta: { id: 42, roles: ['member'] }
     };
