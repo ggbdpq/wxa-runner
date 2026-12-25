@@ -151,4 +151,31 @@ describe.skipIf(!e2eReady)('用户级会话 Storage 端到端', () => {
     expect(await frame2.locator('#status').textContent()).toBe('saved-from-browser|number|2|boolean|true');
     await ctx2.close();
   });
+
+  it('未授权会话接口返回 403 时，跳过预置并隐藏工具栏「存会话」按钮', async () => {
+    const projectPath = createSessionMiniProgram();
+    const sessionDir = createProject({});
+    writeSessionStorage(APPID, { 'token-104': 'preset-tok', ENV_KEY: 1, isFormLogin: true }, { baseDir: sessionDir });
+
+    server = new DevServer({
+      projectPath,
+      port: 0,
+      watch: false,
+      sessionDir,
+      runtimeDir: RUNTIME_DIR,
+      logger: { log: () => undefined, warn: () => undefined, error: () => undefined }
+    });
+    const url = await server.start();
+
+    const ctx = await browser.newContext();
+    await ctx.route('**/__wxa__/session', route => route.fulfill({ status: 403, contentType: 'application/json', body: '{"error":"forbidden"}' }));
+    const page = await ctx.newPage();
+    await page.goto(url);
+    await page.waitForFunction(() => window.__wxa_test_api__);
+    const frame = page.frameLocator('.wxa-pages iframe');
+    await frame.locator('#status').waitFor();
+    expect(await frame.locator('#status').textContent()).toBe('guest|string||string|');
+    expect(await page.locator('.wxa-save-session').count()).toBe(0);
+    await ctx.close();
+  });
 });

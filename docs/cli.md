@@ -102,11 +102,56 @@ wxa-runner dev ./dist --session local --devtools-login
 
 ### 局域网预览与会话授权
 
-**只给同事看页面**时，保持 `WXA_SESSION_LAN_IP` 未设置。确认单项目已编译，在项目目录运行上面的局域网预览命令。多项目模式仅监听本机。
+本机 fork 开放 `--host 0.0.0.0` 后，同一 Runner 单实例单端口即可同时服务本机开发（`http://127.0.0.1:3000/`）与多名局域网同事（`http://<开发机IPv4>:3000/`）。每位同事的浏览器拥有独立的 `localStorage`、页面栈和文件会话，并发操作互相隔离，并同步接收 WXSS/WXML/JS 热更新。
 
-假设开发机的内网 IPv4 是 `192.168.1.10`，同事在同一可互通的网络中打开 `http://192.168.1.10:3000/`。Windows 上用 `ipconfig` 查看当前以太网或 Wi-Fi 地址。`0.0.0.0` 表示监听所有 IPv4 网卡，浏览器要填开发机的实际地址。任何能连到该端口的设备都可能访问页面，按公司网络策略限制访问范围，演示结束按 Ctrl+C 停止 Runner。
+#### 1. 仅开放页面预览（访客态）
 
-**需要共享测试 Storage** 时，默认只有本机通过回环地址能访问会话文件。要额外允许一台设备，在启动 Runner 的终端设置**同事设备的内网 IPv4**。以下示例使用支持此变量的本地 fork，单独选择 `demo` 会话，只使用可共享的测试数据。
+保持 `WXA_SESSION_LAN_IP` 未设置，在已编译的小程序目录运行：
+
+```bash
+wxa-runner dev . --host 0.0.0.0 --port 3000 --no-session --no-setup --no-forward-console
+```
+
+假设开发机的内网 IPv4 是 `192.168.1.10`，同事在同一内网浏览器打开 `http://192.168.1.10:3000/` 即可。Windows 上用 `ipconfig` 查看当前以太网或 Wi-Fi 地址。多项目模式仅监听本机。演示结束按 `Ctrl+C` 停止 Runner。
+
+#### 2. 多人真实联调（从零到一，本机与局域网共用一端口）
+
+`/__wxa__/api/*`（`--devtools-login`）始终仅限本机回环访问，不能放开给局域网；未授权 `/__wxa__/session` 的局域网客户端会自动跳过会话预置并隐藏工具栏「存会话」按钮。若同事需要在局域网走测试环境的真实登录业务，按以下 4 步配合 `local/` 私有 setup 文件完成：
+
+1. **编写本机私有 setup 文件**（放在仓库 `local/` 目录下，已在 `.gitignore` 忽略，避免提交内部地址）：按 `location.hostname` 区分本机与局域网——本机回环直接返回（保留 `--devtools-login` 微信快捷登录），局域网自动预置测试环境并适配非微信登录方式（如手机号验证码登录，由后端为每位同事签发独立 Token）。
+
+```ts
+// local/lan.setup.ts（示例模板，按项目实际登录接口调整）
+import { defineSetup } from '@open-wxa/wxa-runner-core/setup';
+
+const isLoopback = (host: string) =>
+  host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host.endsWith('.localhost');
+
+export default defineSetup(() => ({
+  run(wxa) {
+    if (isLoopback(location.hostname)) return;
+    // 1. 按需预置测试环境标识（不要覆盖已有的登录凭证）
+    // 2. 屏蔽仅本机可用的微信快捷登录，改走测试环境手机号/账号登录
+    // 3. 如非微信登录接口携带了占位 wxCode，可用 wxa.route + wxa.fetch 去掉 wxCode 后透传真实测试环境
+  }
+}));
+```
+
+2. **保留业务编译监听**：先确认小程序自身的编译监听（如 Taro / uni-app watch）仍在运行并更新产物目录。
+3. **启动单个 Runner**：在项目目录同时开启 `--host 0.0.0.0`、`--devtools-login` 和 `--setup`：
+
+```powershell
+node <wxa-runner路径>\packages\cli\bin\wxa-runner.js dev . --host 0.0.0.0 --port 3000 --devtools-login --no-forward-console --setup <wxa-runner路径>\local\lan.setup.ts
+```
+
+4. **分享与验收**：
+   - 自己继续访问 `http://127.0.0.1:3000/`（本机微信快捷登录与「存会话」均不受影响）。
+   - 同事浏览器直接打开 `http://<开发机IPv4>:3000/`（支持 `?path=...` 直达指定页面），用各自测试账号登录后 Token 保存在各自浏览器本地，刷新不丢态，也不共享开发者本人的登录态。
+   - 联调结束按 `Ctrl+C` 停服，或去掉 `--host 0.0.0.0` 与 `--setup` 即可立即撤销局域网访问。
+
+#### 3. 临时共享单台设备的测试 Storage（可选）
+
+默认只有本机通过回环地址能访问 `/__wxa__/session`。仅当确实要把某份非敏感测试 Storage 临时共享给**一台**内网设备时，才在启动 Runner 的终端设置**同事设备的内网 IPv4**，并单独使用 `demo` 会话：
 
 ```powershell
 $env:WXA_SESSION_LAN_IP = '192.168.1.20'
@@ -117,7 +162,7 @@ wxa-runner dev . --host 0.0.0.0 --port 3000 --session demo --no-setup --no-forwa
 
 - 变量只接受一个 `10.0.0.0/8`、`172.16.0.0/12` 或 `192.168.0.0/16` 范围内的 IPv4 地址。填入网段、列表、`0.0.0.0` 或公网地址都不会授权。
 - 用开发机的内网 IPv4 和实际端口直接访问。服务端按连接来源判断，不采信代理转发头。`Host` 必须匹配服务端地址和端口，若有 `Origin`，必须与该 HTTP 地址同源。
-- 授权允许对当前会话的 `/__wxa__/session` **读取、覆盖和删除**。它不限制谁能看页面，也不开放仅限本机的[开发者工具登录接口](./devtools-login.md)。
+- 授权允许对当前会话的 `/__wxa__/session` **读取、覆盖和删除**。它不限制谁能看页面，也不开放仅限本机的[开发者工具登录接口](./devtools-login.md)。未授权的局域网设备会自动隐藏工具栏「存会话」按钮。
 - HTTP 明文传输，IP 可能被重新分配。仅在可信内网临时使用，避免共享个人登录态或生产数据。要从空白浏览器状态开始，请用新的隐私窗口。
 
 **取消授权**时，先按 Ctrl+C 停止 Runner，在同一 PowerShell 窗口清除变量，再按需重启。只改变量不会影响已运行的进程。

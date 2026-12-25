@@ -35,8 +35,8 @@ async function main() {
   });
   const testApi = installTestApi(host, ready);
 
-  if (info.session) await applySessionStorage(host, info.session);
-  if (info.session && info.liveReload !== false) {
+  const sessionAllowed = info.session ? await applySessionStorage(host, info.session) : false;
+  if (info.session && sessionAllowed && info.liveReload !== false) {
     host.shell.enableSaveSession(() => saveSessionStorage(host, info.session!.profile));
   }
   if (info.setup && !(await runSetup(host, info.setup))) return;
@@ -48,15 +48,15 @@ async function main() {
 
 /**
  * 在 setup 和逻辑层创建前注入用户级会话 Storage（~/.wxa-runner/storage/<appid>/<profile>.json）。
- * 默认仅限本机，未通过 WXA_SESSION_LAN_IP 授权的局域网请求收到 403 时跳过预置。
+ * 默认仅限本机，未通过 WXA_SESSION_LAN_IP 授权的局域网请求收到 403 时跳过预置并隐藏「存会话」按钮。
  */
-async function applySessionStorage(host: Host, session: NonNullable<AppInfo['session']>): Promise<void> {
+async function applySessionStorage(host: Host, session: NonNullable<AppInfo['session']>): Promise<boolean> {
   try {
     const res = await fetch('/__wxa__/session');
-    if (!res.ok) return;
+    if (!res.ok) return false;
     const payload = await res.json();
     const storage = payload?.storage;
-    if (!storage || typeof storage !== 'object' || Array.isArray(storage)) return;
+    if (!storage || typeof storage !== 'object' || Array.isArray(storage)) return true;
     const keys: string[] = [];
     for (const [key, value] of Object.entries(storage)) {
       try {
@@ -68,8 +68,10 @@ async function applySessionStorage(host: Host, session: NonNullable<AppInfo['ses
       }
     }
     if (keys.length) console.info(`[wxa-runner] 会话 ${session.profile} 已预置 ${keys.length} 项 Storage（${keys.join(', ')}）`);
+    return true;
   } catch (error) {
     console.warn('[wxa-runner] 读取会话 Storage 失败，跳过预置', error);
+    return false;
   }
 }
 
